@@ -102,6 +102,92 @@ def shim(vm, cls, name, desc):
         return lambda a, b: min(a, b)
     if cls == 'java/util/Objects' and name == 'requireNonNull':
         return lambda o: o
+    # --- kleine Ergaenzungen und Stubs fuer Drittbibliotheken (nur fuer den Audit
+    #     der Klassen-Initialisierer; sie liefern keine echte Funktionalitaet)
+    if cls == 'java/lang/Math' and name == 'toIntExact':
+        return lambda v: jvm._i32(int(v))
+    if cls == 'java/lang/String' and name == 'repeat':
+        return lambda s, n: s * n
+    if cls == 'java/security/SecureRandom':
+        if name == '<init>': return lambda this: None
+        if name == 'nextBytes':
+            def _nb(this, arr):
+                import os as _os
+                arr.data[:] = list(_os.urandom(len(arr.data)))
+                return None
+            return _nb
+    if cls == 'org/slf4j/LoggerFactory' and name == 'getLogger':
+        def _gl(*a):
+            o = JObj('org/slf4j/Logger')
+            for m in ('info', 'warn', 'error', 'debug', 'trace'):
+                o.fields[m] = (lambda *x: None)
+            return o
+        return _gl
+    if cls == 'org/slf4j/Logger':
+        if name == 'isDebugEnabled': return lambda this: False
+        if name == 'isInfoEnabled': return lambda this: True
+        if name in ('info', 'warn', 'error', 'debug', 'trace'): return lambda this, *a: None
+    if cls == 'com/google/gson/Gson':
+        if name == '<init>': return lambda this: None
+        if name == 'toJson': return lambda this, o: 'null'
+        if name == 'fromJson': return lambda this, *a: None
+    if cls == 'com/google/gson/GsonBuilder':
+        if name == '<init>': return lambda this: None
+        if name == 'create':
+            def _cr(this):
+                o = JObj('com/google/gson/Gson'); o.fields['gson'] = True; return o
+            return _cr
+        if name in ('setPrettyPrinting', 'disableHtmlEscaping', 'serializeNulls'): return lambda this, *a: this
+    if cls == 'com/sun/jna/NativeLibrary':
+        if name == 'getInstance':
+            def _gi(*a):
+                o = JObj('com/sun/jna/NativeLibrary'); o.fields['fn'] = {}
+                return o
+            return _gi
+        if name == 'getFunction':
+            def _gf(this, nm):
+                o = JObj('com/sun/jna/Function'); o.fields['name'] = nm
+                return o
+            return _gf
+    if cls == 'com/sun/jna/Function':
+        if name == 'invoke': return lambda this, *a: 0
+    if cls == 'java/lang/Enum':
+        if name == '<init>':
+            def _ei(this, nm, ordv):
+                this.fields['name'] = nm; this.fields['ordinal'] = ordv; return None
+            return _ei
+        if name == 'name': return lambda this: this.fields['name']
+        if name == 'ordinal': return lambda this: this.fields['ordinal']
+        if name == 'toString': return lambda this: this.fields['name']
+    if cls == 'java/util/List' and name == 'of':
+        return lambda *a: list(a)
+    if cls == 'java/util/Set' and name == 'of':
+        return lambda *a: list(a)
+    if cls == 'java/util/Map' and name == 'of':
+        return lambda *a: {a[i]: a[i+1] for i in range(0, len(a), 2)}
+    if cls == 'java/lang/Record':
+        if name == '<init>': return lambda this: None
+    if cls == 'java/util/regex/Pattern':
+        if name == 'compile':
+            def _c(regex, *a):
+                import re as _re
+                o = JObj('java/util/regex/Pattern')
+                o.fields['re'] = _re.compile(regex)
+                return o
+            return _c
+        if name == 'matcher':
+            def _m(this, s):
+                o = JObj('java/util/regex/Matcher'); o.fields['m'] = this.fields['re'].search(s)
+                return o
+            return _m
+        if name == 'asPredicate':
+            def _ap(this):
+                rx = this.fields['re']
+                return JFunc(vm, '', '', '')  # Platzhalter, siehe unten
+            return _ap
+    if cls == 'java/util/regex/Matcher':
+        if name == 'matches': return lambda this: this.fields['m'] is not None
+        if name == 'find': return lambda this: this.fields['m'] is not None
     return _orig(vm, cls, name, desc)
 
 jvm.shim = shim
@@ -134,12 +220,65 @@ def digest_python(path, skip='META-INF/kuroplus-bootstrap-integrity.json'):
         md.update(hashlib.sha256(z.read(n)).digest())
     return md.hexdigest(), len(names)
 
+def audit_initializers():
+    """Fuehrt alle <clinit>-Bloecke aus und protokolliert die JDK-Aufrufe."""
+    import glob, collections
+    global _orig
+    native = []
+    old = jvm.shim
+
+    def spy(vm, cls, name, desc):
+        f = old(vm, cls, name, desc)
+        if cls == 'com/sun/jna/NativeLibrary' and name == 'getInstance' and f:
+            def g(*a):
+                native.append((vm.log[-1].split('.')[0], a[0] if a else None))
+                return f(*a)
+            return g
+        return f
+
+    jvm.shim = spy
+    stats = collections.Counter()
+    calls = collections.Counter()
+    net = ('java/net/', 'javax/net/', 'java/rmi/', 'ProcessBuilder', 'Runtime.exec',
+           'java/io/File', 'java/nio/file/Files', 'System.exit', 'Runtime.halt')
+    files = sorted(glob.glob(os.path.join(UNPACK, 'kb/**/*.class'), recursive=True))
+    for path in files:
+        cls = 'kb/' + path.split('/kb/')[-1][:-6]
+        vm = new_vm()
+        try:
+            k = vm.load(path)
+        except Exception:
+            stats['nicht lesbar'] += 1
+            continue
+        m = k.methods.get(('<clinit>', '()V'))
+        if m is None or m.code is None:
+            stats['ohne <clinit>'] += 1
+            continue
+        try:
+            vm.run_method(k, m, [], None)
+            stats['ok'] += 1
+            for c in vm.log:
+                calls[c] += 1
+        except Exception as e:
+            stats['blockiert'] += 1
+            print(f"  blockiert: {cls} — {type(e).__name__}: {str(e)[:70]}")
+    jvm.shim = old
+    print(dict(stats))
+    print("distinkte JDK-Aufrufe:", len({c for c in calls if not c.startswith('kb')}))
+    side = [c for c in calls if any(x in c for x in net)]
+    print("Datei-/Netz-/Prozess-Spuren:", side if side else "keine")
+    print("native Bibliotheken im <clinit>:")
+    for c, lib in native:
+        print(f"  {c:42s} {lib}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--jar', default=KURO_JAR)
     ap.add_argument('--key', action='store_true')
     ap.add_argument('--pool', action='store_true')
     ap.add_argument('--inventory', action='store_true')
+    ap.add_argument('--init', action='store_true', help='alle <clinit> ausfuehren und auditieren')
     a = ap.parse_args()
 
     SALT = "5eac78035ec7294f7874e84f3f48fb9a2b6938ba2114c0dab48c05b8a885773a"
@@ -169,6 +308,9 @@ def main():
         cnt = struct.unpack('>H', plain[:2])[0]
         print(f"{fn[:16]}… : {len(data)} B Chiffrat -> {len(plain)} B Klartext, {cnt} Strings,"
               f" {vm.calls} Aufrufe")
+
+    if a.init:
+        audit_initializers()
 
     if a.inventory:
         d, calls = digest_jar(a.jar)

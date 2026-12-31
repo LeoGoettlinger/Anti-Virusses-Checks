@@ -17,6 +17,7 @@ Zwei Dinge sind inzwischen **bewiesen statt vermutet**:
 
 - **Die drei Quellcode-Archive sind unveränderte Upstream-Stände.** Jede einzelne Datei wurde per Git-Blob-SHA1 gegen den echten Commit bei GitHub geprüft: Spectre 707/707 und Donut 283/283 byte-identisch, Grinch 338/376 identisch und 38 nur mit anderem Zeilenende (CRLF, ImGui-Projektdateien) — 0 inhaltliche Abweichungen, 0 zusätzliche, 0 fehlende Dateien.
 - **Kuros eigene Methoden liefern die Ergebnisse selbst.** Ein eigens geschriebener Mini-Interpreter führt den echten Bytecode aus: die Schlüsselableitung, die AES-GCM-Entschlüsselung der String-Pools und der Inventar-Digest entstehen durch Kuros Code und stimmen Byte für Byte mit den unabhängigen Rechnungen überein (`720d2333…`, Abschnitt 15).
+- **Die statischen Initialisierer tun nichts Verstecktes.** Alle 15 `<clinit>`-Blöcke wurden im Interpreter ausgeführt: sie entschlüsseln jeweils ihren eigenen Stringpool und bauen Konstanten — kein Datei-, Netzwerk- oder Prozesszugriff. Einzige Systembindung: der OS-Schlüsselspeicher über JNA (Keychain/Secret Service, Abschnitt 15.10).
 - **Das Kuro-JAR ist nach der Signatur nicht manipuliert.** Die Ed25519-Signatur des Integritätsmanifests ist gültig, und die darin signierte Prüfsumme habe ich aus den 111 JAR-Einträgen selbst nachgerechnet — sie stimmt exakt.
 
 | Datei | Typ | Ergebnis | Risiko |
@@ -612,6 +613,8 @@ Damit die Beweise nicht überinterpretiert werden:
 | Gegenprobe | 1 Byte geändert / fremdes JAR / inneres JAR | 🟢 drei verschiedene, korrekte Hashes |
 | Selbstschutz beim Archivlesen | 1024-Limit, Namens-Whitelist, Zip-Slip-Blacklist, Größenbudget | 🟢 vorhanden und wirksam |
 | Laufzeit-Konstanten | `ConstantDynamic`-Bootstraps ausgeführt | 🟢 Klartext-Konstanten extrahiert, Aufruferbindung aktiv |
+| Klassen-Initialisierer | alle 15 `<clinit>` ausgeführt | 🟢 0 Datei-/Netz-/Prozess-Spuren |
+| Native Bindung beim Laden | JNA-Aufrufe im `<clinit>` protokolliert | 🟠 Keychain (macOS) / Secret Service (Linux) — Gerätebindung |
 
 **Fazit der siebten Runde:** Die Entschlüsselung, die Signaturkette und der Inventar-Hash aus den Runden 2–6 sind jetzt nicht mehr nur nachgerechnet, sondern **durch Kuro selbst reproduziert**. Das erhöht die Sicherheit der Aussage „das JAR ist unmanipuliert und enthält keinen Stealer" deutlich — denn eine Fälschung müsste nicht nur meine Python-Nachbauten täuschen, sondern auch den eigenen, signierten Prüfcode des JAR, und das gleichzeitig.
 
@@ -622,3 +625,35 @@ analyse/mini_jvm.py        # Classfile-Parser + Interpreter
 analyse/jdis.py            # Disassembler (mit Switch-Dekodierung)
 analyse/run7_execute.py    # Shims + Treiber:  --key  --pool  --inventory
 ```
+
+### 15.10 Zusatzachse: was beim Laden der Klassen wirklich passiert
+
+Ein `<clinit>` (statischer Initialisierer) läuft, sobald die Klasse zum ersten Mal benutzt wird — dort versteckt sich üblicherweise alles, was „beim Start" passiert. Statt diese Blöcke zu lesen, wurden sie **alle ausgeführt**:
+
+| Kennzahl | Wert |
+|---|---|
+| Bootstrap-Klassen geprüft | 50 |
+| davon mit `<clinit>` | 15 |
+| vollständig im Interpreter durchgelaufen | **15 / 15** |
+| distinkte JDK-Aufrufe insgesamt | 44 |
+| Spuren von Datei-, Netzwerk- oder Prozesszugriff | **keine** |
+
+Das Muster ist bei 12 der 15 Klassen identisch und harmlos:
+
+```
+Class.getResourceAsStream(<eigener Pool>)  →  DataInputStream  →  Cipher(AES/GCM)  →  Konstanten
+```
+
+Also: die Klasse liest **ihren eigenen** verschlüsselten Stringpool aus dem JAR, entschlüsselt ihn und baut daraus ihre Konstanten. Kein `Files.*`, kein `Socket`, kein `ProcessBuilder`, kein `System.exit`.
+
+**Der eine echte Fund dieser Achse:** Drei `<clinit>`-Blöcke laden über JNA native Bibliotheken — ausgeführt und ausgelesen:
+
+| Klasse (anonym) | geladene Bibliothek | Plattform |
+|---|---|---|
+| `k52379cc19be9c86e$k6e9761912ef8c553` | `/System/Library/Frameworks/Security.framework/Security` | macOS **Keychain** |
+| `k52379cc19be9c86e$k8be82c14ddbe077d` | `libglib-2.0.so.0` | Linux (GLib) |
+| `k52379cc19be9c86e$k8be82c14ddbe077d` | `libsecret-1.so.0` | Linux **Secret Service** |
+
+Das ist die Gerätebindung aus Abschnitt 14.3, jetzt belegt statt vermutet: Kuro kann ein Geheimnis in **Keychain bzw. Secret Service** ablegen und wieder lesen. Kein Schadverhalten, aber eine Fähigkeit, die man kennen sollte — ein Cheat-Client, der den OS-Schlüsselspeicher benutzt, hinterlässt dort einen Eintrag, und dieser Eintrag ist lesbar für alles, was im selben Benutzerkonto läuft. `ka0cdcad4cbc1b477` (Browser-Öffner) initialisiert beim Laden nur einen `SecureRandom`.
+
+Einschränkung, die dazugehört: JNA, Gson und slf4j sind in diesem Lauf **Stubs** — sie tun nichts. Die *Namen* der geladenen Bibliotheken sind aber Argumente aus Kuros Bytecode (über `ConstantDynamic` entschlüsselt), keine Artefakte der Ersatzschicht. Auf einem Windows-System käme an dieser Stelle der CryptoAPI-Pfad (`advapi32`/`Crypt32`) zum Zug, der in der Free-Version nicht enthalten ist.

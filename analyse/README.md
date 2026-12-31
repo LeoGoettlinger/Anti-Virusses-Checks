@@ -22,6 +22,7 @@ python3 -c "import zipfile; zipfile.ZipFile('Kuro-26.3-1.0.1.jar').extractall('/
 python3 analyse/run7_execute.py --key        # Schlüsselableitung: Kuro-Bytecode vs. Python
 python3 analyse/run7_execute.py --pool       # AES-GCM-Stringpool entschlüsseln
 python3 analyse/run7_execute.py --inventory  # Inventar-Digest über das echte JAR
+python3 analyse/run7_execute.py --init       # alle <clinit> ausführen + auditieren
 ```
 
 Erwartete Ausgaben:
@@ -31,6 +32,7 @@ Erwartete Ausgaben:
 | `--key` | `b924dd65…707e70` — identisch in beiden Spalten |
 | `--pool` | 3.510 B Chiffrat → 3.446 B Klartext, 43 Strings |
 | `--inventory` | `720d2333…276431` = Wert aus `META-INF/kuroplus-bootstrap-integrity.json` |
+| `--init` | 15/15 Initialisierer laufen durch, 44 JDK-Aufrufe, 0 Datei-/Netz-/Prozess-Spuren; 3 native Bibliotheken (Keychain, libsecret) |
 
 ## Dateien
 

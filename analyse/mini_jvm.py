@@ -1025,6 +1025,10 @@ class VM:
                 for ai in arg_idx:
                     if k.cp[ai][0] == 'string':
                         recipe = k.utf(k.cp[ai][1]); break
+                    if k.cp[ai][0] == 'dyn':      # Rezept selbst als dynamische Konstante
+                        v = self.eval_dyn(k, ai)
+                        if isinstance(v, str):
+                            recipe = v; break
                 if recipe is None:
                     raise ValueError('indy ohne Rezept')
                 out = []
