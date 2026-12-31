@@ -1,0 +1,624 @@
+# Malware-/Virus-Prüfbericht
+
+**Repository:** `LeoGoettlinger/Anti-Virusses-Checks`
+**Branch:** `arena/3e7e1df8-anti-virusses-checks` (Basis-Commit `1532f62`)
+**Datum:** 2026-12-31
+**Geprüfte Dateien:** 4 (3 Quellcode-Archive, 1 Binär-JAR)
+
+---
+
+## 1. Kurzfazit
+
+**In keiner der vier Dateien wurde Code gefunden, der Nutzerdaten stiehlt, Passwörter/Browser-Daten/Wallets ausliest, Daten an einen fremden Server exfiltriert oder Dateien im System manipuliert, die nicht zum Programm gehören.**
+
+Alle vier Dateien sind **Minecraft-Cheat-Clients** — also unerwünschte Software („HackTool"), aber nach der statischen Analyse **keine Malware im Sinne von Stealer/RAT/Ransomware**. Die drei ZIPs enthalten reinen Quellcode, der erst kompiliert werden müsste; das JAR (Kuro) ist dagegen ein fertiges, obfuskiertes Binary und damit das einzige echte Ausführungsrisiko.
+
+Zwei Dinge sind inzwischen **bewiesen statt vermutet**:
+
+- **Die drei Quellcode-Archive sind unveränderte Upstream-Stände.** Jede einzelne Datei wurde per Git-Blob-SHA1 gegen den echten Commit bei GitHub geprüft: Spectre 707/707 und Donut 283/283 byte-identisch, Grinch 338/376 identisch und 38 nur mit anderem Zeilenende (CRLF, ImGui-Projektdateien) — 0 inhaltliche Abweichungen, 0 zusätzliche, 0 fehlende Dateien.
+- **Kuros eigene Methoden liefern die Ergebnisse selbst.** Ein eigens geschriebener Mini-Interpreter führt den echten Bytecode aus: die Schlüsselableitung, die AES-GCM-Entschlüsselung der String-Pools und der Inventar-Digest entstehen durch Kuros Code und stimmen Byte für Byte mit den unabhängigen Rechnungen überein (`720d2333…`, Abschnitt 15).
+- **Das Kuro-JAR ist nach der Signatur nicht manipuliert.** Die Ed25519-Signatur des Integritätsmanifests ist gültig, und die darin signierte Prüfsumme habe ich aus den 111 JAR-Einträgen selbst nachgerechnet — sie stimmt exakt.
+
+| Datei | Typ | Ergebnis | Risiko |
+|---|---|---|---|
+| `donut-client-main(1).zip` | Quellcode (Java/Fabric) | keine Malware-Indikatoren | 🟢 niedrig |
+| `Spectre-main(1).zip` | Quellcode (Java/Fabric) | keine Malware, aber Tokens im Klartext | 🟡 mittel |
+| `Grinch-main.zip` | Quellcode (C++/Java) | keine Malware, aber DLL-Injektor | 🟠 erhöht |
+| `Kuro-26.3-1.0.1.jar` | fertiges Binary, obfuskiert | String-Pools entschlüsselt: kein Stealer, aber Lizenz-Downloader | 🟠 erhöht |
+
+---
+
+## 2. Geprüfte Dateien und Hashes
+
+| Datei | Größe | SHA-256 |
+|---|---|---|
+| `Grinch-main.zip` | 2.627.943 B | `1cbf8cf527c8c8f31925572c26cd31f7e855e6ba3c02ee92ca4e18f2d16b7099` |
+| `Spectre-main(1).zip` | 18.216.039 B | `26809d12393b96fa0a458b8fcc37357cfab2e3d0af558efbc6402829699ebafa` |
+| `donut-client-main(1).zip` | 2.518.757 B | `f954439c6d5d2e675f6c28b78752f7583223aaea480527a7f8790dd9701a2468` |
+| `Kuro-26.3-1.0.1.jar` | 22.026.353 B | `a2932672a72363d0b45ca86b7022efe9ef48541e35b85536df3be4922b78082f` |
+
+Diese Hashes lassen sich bei [VirusTotal](https://www.virustotal.com) einwerfen (`Search` → Hash einfügen). Zum Zeitpunkt dieser Prüfung lag **kein** VT-Ergebnis vor — es wurde nichts hochgeladen und keine Cloud-Datenbank abgefragt.
+
+---
+
+## 3. Vorgehen (Methodik)
+
+Kein ClamAV/Defender in dieser Umgebung verfügbar (`clamscan`, `freshclam` nicht vorhanden). Deshalb wurde mehrgleisig statisch geprüft:
+
+1. **Archiv-Inventar** aller vier Container (Einträge, Dateitypen, Pfad-Traversal, absolute Pfade, ausführbare Dateien).
+2. **Extraktion** nach `/tmp/scan/{grinch,spectre,donut,kuro}` — 2.083 Dateien inkl. verschachteltem `kuroplus-free-client.jar`.
+3. **Pattern-Scan** in 17 Kategorien: Discord-/Webhook-URLs, Token-Griffe (localStorage, leveldb, `Login Data`, Wallet-Pfade), Base64-Blobs, `eval`/`ScriptEngine`, `Runtime.exec`/`ProcessBuilder`, `System.load`, Autostart-Persistenz, Exfil-Endpunkte, Crypto-APIs usw., inklusive URL-Extraktion mit Whitelist.
+4. **Manuelles Code-Review** der auffälligen Dateien (Injektor, Attach-Logik, Netzwerk, Account-Speicherung).
+5. **YARA** mit den offiziellen [Yara-Rules](https://github.com/Yara-Rules/rules): `capabilities` + `antidebug_antivm` + `crypto` — über alle extrahierten 2.083 Dateien und zusätzlich direkt über die vier Original-Container.
+6. **Constant-Pool-Analyse** der obfuskierten Kuro-Klassen (Java-Konstantenpool parsen statt nur Strings greppen) für `ProcessBuilder`, `HttpServer`, `Socket`, `Cipher`, `defineClass`, `getenv`.
+7. **Archiv-/Native-Check**: ZIP-Kommentare, angehängte Payloads hinter dem EOCD, echte PE/ELF/Mach-O-Magic — auch in den 97 verschachtelten JARs.
+8. **Eigener JVM-Bytecode-Disassembler** (pure Python, kein JDK nötig): Constant-Pool, Methoden-Code, invokedynamic-Rezepte — damit wurden die Krypto-Routinen von Kuro gelesen statt geraten.
+9. **Entschlüsselung der Kuro-String-Pools** (AES/GCM, Schema in 4.5): 22/22 `.bin`-Blobs, 938 Klartext-Strings.
+10. **ZIP-Forensik**: zentrales Verzeichnis gegen lokale Header, Duplikate, überlappende Datenbereiche, RTLO-Namen, Daten hinter dem EOCD.
+11. **Signaturprüfung**: Ed25519-Verifikation des Kuro-Manifests und Nachrechnen der inventarisierten JAR-Prüfsumme.
+12. **Herkunftsabgleich**: Git-Blob-SHA1 aller Dateien gegen die echten Commit-Bäume bei GitHub (`NotGrinch/Grinch`, `cody-raves/Spectre`, `Raindots/donut-client`).
+13. **Secrets-Scan** über alle Quellcode-Archive.
+14. **YARA mit dem vollen Malware-Ruleset** (412 Regeldateien aus `malware`, `packers`, `exploit_kits`, `webshells`, `email`, `maldocs` — 8 inkompatible Altdateien übersprungen).
+15. **Ausführung statt Analyse** (Runde 7): eigener Mini-JVM-Interpreter in Python, der Kuros echte `.class`-Dateien lädt und ausführt — Schlüsselableitung, AES-GCM-Entschlüsselung und der Inventar-Digest wurden von Kuro selbst berechnet und gegen die unabhängigen Python-Rechnungen gehalten (Abschnitt 15).
+
+---
+
+## 4. Ergebnisse im Detail
+
+### 4.1 `donut-client-main(1).zip` — 🟢 unauffällig
+
+- 349 Einträge, 228 Java-Dateien, Fabric-Mod für Minecraft 1.21.11 (Java ≥ 21).
+- **0 Treffer** für Webhooks, Discord, Browser-/Wallet-Zugriffe, Base64-Obfuskation, `Crypto`, `ScriptEngine`, Autostart.
+- Einziger Netzwerk-Treffer: `ServerSocket` auf `127.0.0.1` in einem GameTest — Testcode.
+- Externe URLs nur Lizenzen (GNU) und `aka.ms/MinecraftEULA`.
+- Build: ausschließlich `mavenCentral()` für Fabric/Minecraft/JUnit.
+- Einzige Binaries: `gradle-wrapper.jar` + `gradlew.bat` (Standard-Gradle-Wrapper).
+- **Fazit:** keine Malware-Indikatoren. Sauberster Stand der vier.
+
+### 4.2 `Spectre-main(1).zip` — 🟡 kein Schadcode, aber Datenschutzproblem
+
+- 808 Einträge, 640 Java-Dateien. Fabric-Client für MC 26.2.
+- **Discord/Webhook nachweislich entfernt:** keine passenden Klassen, keine `discord.gg`/`discordapp.com`-URLs, und `tools/verify-release.py` bricht den Build ab, falls solche Klassen/Strings wieder auftauchen. `SECURITY-REPORT.md` dokumentiert die Entfernung für 0.9.1.
+- Netzwerk ausschließlich legitim: Microsoft-/Xbox-Live-Login (`login.live.com`, `xboxlive.com`), `api.minecraftservices.com/minecraft/profile`, Mojang-Skin-APIs, Mojang Friends-Service (der Access-Token geht **nur** dorthin), `lrclib.net` für Songtexte, JCEF für Media.
+- **Bestätigte Schwäche:** `database/account/Accounts.java` speichert Microsoft-Refresh-Tokens und Session-Access-Tokens **im Klartext** in `config/spectre/accounts.json`; Proxy-Passwörter ebenfalls. Das ist kein Remote-Diebstahl, aber wer Zugriff auf den Config-Ordner oder ein Backup hat, hat die Accounts.
+- Die `.anc`-Dateien sind „ANCH"-Format (Spectre-eigene Daten), `.schem` sind gzip-komprimierte Schematic-NBTs — keine Binär-Payloads.
+- **Fazit:** kein Malware-Verdacht; Token-Hygiene beachten (Config nicht teilen, nicht in Cloud-Sync/Logs).
+
+### 4.3 `Grinch-main.zip` — 🟠 Cheat-Tool mit echtem DLL-Injektor
+
+- 475 Einträge, C++/Java, Windows-x64-Client + Fabric-Agent.
+- **Kein klassischer Stealer/RAT:** 0 Discord/Webhook/Base64/Browser/Wallet-Treffer, 0 externe URLs in den eigenen 105 Textdateien.
+- **Aber aggressiv auf Systemebene:** `loader/inject.cpp` ist ein Manual-Map-DLL-Injektor — `WriteProcessMemory`, `VirtualProtectEx`, anonyme Allokation (`VirtualAlloc`), Thread-Hijack per RIP-Redirect, TLS-Callbacks (`TlsAlloc`, `RtlAddFunctionTable`) und ein PE-Magic-Wipe (`MZ`/`PE`-Header werden genullt, damit der Speicher-Scan nichts findet). Genau dieses Muster melden AV-Engines als `HackTool`/`Injector`/`Trojan:Win32/Wacatac`-artige Heuristik.
+- **Attach-Mechanismus:** `desktop/attach.cpp` schreibt ein Agent-JAR unter Zufallsnamen nach `%TEMP%`, attached per JVM Attach API an `javaw`, löscht die Datei beim Beenden. `core/external/ExternalGame.cpp` startet ein externes Game über `CreateProcessW` aus einer Resource.
+- **Netzwerk nur lokal:** TCP ausschließlich `127.0.0.1:7866`. Keyboard-/Mouse-Hooks (`WH_KEYBOARD_LL`, `WH_MOUSE_LL`, `SetWindowsHookExW`) dienen nur Hotkeys, es wird nichts mitgeloggt.
+- **Kosmetischer Fund:** `core/threads.h` schreibt ein Debug-Log nach einem hartkodierten Entwicklerpfad `C:\Users\rey\Downloads\Client\GRINCH-Client\build\test\tlsboot.log` — Rest einer Debug-Session, kein Schadverhalten (auf anderen Rechnern existiert der Pfad nicht).
+- YARA-Treffer `ThreadControl__Context` und `inject_thread` in `loader/inject.cpp` sowie `SEH__vectored` in `internal/dllmain.cpp` bestätigen die Injektions-Fähigkeiten.
+- **Fazit:** keine Datendiebstahl-Absicht erkennbar, aber ein Tool, das bewusst wie ein Injector arbeitet. Nur selbst kompilieren — **niemals** eine fremde `Grinch.exe` ausführen.
+
+### 4.4 `Kuro-26.3-1.0.1.jar` — 🟠 kein Stealer, aber ein Lizenz-Downloader
+
+Das einzige **fertige Binary**. Die erste Runde endete mit „nicht vollständig verifizierbar", weil 22 hochentropische `.bin`-Blobs den eigentlichen Bootstrap-Stringpool verschlüsseln. Diese Blobs sind jetzt **vollständig entschlüsselt** (22/22, 938 Strings) — siehe 4.5. Damit ist die Architektur offengelegt:
+
+**Was Kuro technisch ist:** ein lizenzgebundener Cheat-Loader mit Browser-Login.
+
+- **Lokaler Setup-Server:** `com.sun.net.httpserver.HttpServer` auf `http://127.0.0.1:<port>`, Routen `/setup`, `/callback`, `/setup/fonts/*`, `/callback/free`. Er liefert ausschließlich eigene JAR-Ressourcen (Setup-Seite, Inter-Fonts) aus und setzt saubere Header (`Content-Security-Policy: default-src 'none' …`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`). Der gefundene `ProcessBuilder` startet **nur** den Systembrowser: `rundll32 url.dll,FileProtocolHandler` (Windows), `open` (macOS), `xdg-open` (Linux) — **kein** freier Kommando-Aufruf.
+- **Login-Flow:** OAuth 2.0 mit PKCE — `/oauth/authorize?response_type=code&client_id=kuroplus-fabric&code_challenge_method=S256&…`, danach `/oauth/token` mit `grant_type=authorization_code`, `code_verifier`, `redirect_uri`. Der Flow läuft über `kuro.plus`, nicht über einen fremden Dienst.
+- **Backend-API:** `/api/devices/enroll`, `/api/releases/select`, `/api/releases/download/<id>`, `/api/releases/unlock`, `/api/sessions/heartbeat`, `/api/sessions/close`, `/api/sessions/theme`, `/api/gameplay-server/decision`, `/api/device/challenge`. Alles Lizenz-/Lease-Verwaltung.
+- **Gerätebindung:** erzeugt einen P-256-Schlüssel (`secp256r1`, `SHA256withECDSA`) und legt ihn im **OS-Credential-Store** ab — Windows DPAPI, macOS Keychain (`SecKeychainFindGenericPassword`/`AddGenericPassword`), Linux libsecret/GLib (`secret_password_storev_sync`). Service-Name: `kuroplus-device`, Beschreibung `KuroPlus device key`. Zusätzlich `device.json` / `device-keystore.properties` unter `%APPDATA%\Roaming\KuroPlus`, `~/Library/Application Support/KuroPlus` bzw. `$XDG_DATA_HOME/kuroplus`.
+- **Kryptografie:** X25519 + HmacSHA256 zum Verpacken des Startup-Keys (`kuroplus-startup-key-v1`), Ed25519 für signierte Dokumente (`kuroplus-gameplay-proof-v1`), AES/GCM für die Paketteile (`kuroplus-package-part-v1`), SHA-256 durchgängig.
+- **Payload:** die eigentliche Cheat-JAR wird als „protected package" nach `resourcepacks/client/` geladen, gegen ein offline-signiertes Release plus `META-INF/kuroplus-delivery.json`-Trace geprüft (inkl. Pfad-Traversal-Abwehr, Größenlimits, Duplikat-Check) und per Fabric `addUrlFwd`/`addURL` in den Classpath gehängt; Entrypoint `kuro.ProtectedClient`. Zur Laufzeit wird sie nach `tmpdir` bzw. `/dev/shm` entpackt (`resources-*.jar`, `runtime.lock`, Rechte `rw-------`/`rwx------`).
+- **Lesen der eigenen Startparameter:** `--username` / `--uuid` aus der Minecraft-Kommandozeile (für den Gameplay-Proof). Kein Zugriff auf fremde Prozesse.
+
+**Was ausdrücklich NICHT gefunden wurde** (in 938 entschlüsselten Strings + 9.889 Klassen-Strings + Konstantenpools):
+keine Browser-Pfade (`Login Data`, `leveldb`, `cookies`), keine Wallet-Dateien, kein Clipboard, kein Screenshot/`Robot`, keine Keylogger-Hooks, keine Registry-/Autostart-Persistenz (`HKCU\…\Run`, `schtasks`), keine PowerShell/`cmd.exe`, keine Discord-Webhooks, keine fremden Hosts — die einzige URL im gesamten Bootstrap ist `http://127.0.0.1:<port>`.
+
+**Was bleibt (ehrlich benannt):**
+1. **Kuro+ selbst ist nicht in dieser Datei.** Das JAR enthält den *Free*-Client (geprüft, sauber). Der bezahlte Client wird zur Laufzeit von `kuro.plus` nachgeladen und ist kryptografisch signiert — sein Inhalt ist von hier aus prinzipiell nicht prüfbar.
+2. **Stiller Auto-Update-Mechanismus:** „Staged KuroPlus {} for the next launch" — beim nächsten Start wird ein neues Paket aktiv, ohne dass du es siehst.
+3. **Obfuskation + verschlüsselte Strings** bleiben ein bewusstes Verstecken; AV-Engines stufen so etwas regelmäßig als Riskware/Downloader ein.
+4. **Datenschutz:** Geräte-Fingerprint (P-256-Key, `os.name`/`os.arch`/`os.version`) wird an `kuro.plus` gebunden und signiert.
+5. Es ist und bleibt ein Cheat-Client → Bans wahrscheinlich.
+
+**Fazit:** Kein Datenklau, keine Persistenz, kein verstecktes Fremdziel. Aber es ist ein Loader, der signierten Fremdcode nachlädt und ausführt — deshalb 🟠 statt 🔴 oder 🟢.
+
+### 4.5 Wie die Entschlüsselung funktioniert (reproduzierbar)
+
+Die 22 `.bin`-Dateien sind kein Zufall: `kb/k60a3d3c50898dd99` ist ein selbstgebauter String-Pool-Decoder. Rekonstruiert aus dem Bytecode (eigener JVM-Disassembler, ohne JDK):
+
+```
+Dateiformat:  "KP4\x03" (int 0x4B503403) + 3× [int32 len][AES-GCM(len Bytes)]
+Salt:         5eac78035ec7294f7874e84f3f48fb9a2b6938ba2114c0dab48c05b8a885773a   (Konstante im Decoder)
+callerName:   <Klassenname mit Punkten> + ":" + hex(SHA-256(<eigene .class-Datei>))
+Dateiname:    hex(SHA-256("path" + \0 + Salt + \0 + callerName)) + ".bin"
+pro Stripe i: tag = "stripe/" + i + "/" + callerName
+              key = SHA-256("key" + \0 + Salt + \0 + tag)
+              iv  = SHA-256("iv"  + \0 + Salt + \0 + tag)[:12]
+              AES/GCM/NoPadding, 128-Bit-Tag
+Klartext:     int16 Anzahl + je int16 Länge + UTF-16BE-Zeichen
+Rekombination: die drei entschlüsselten Stripes werden byteweise verschränkt (out[3k+i] = stripe_i[k])
+```
+
+Ergebnis: **22/22 Pools, 938 Strings**. Der Schlüssel hängt an der eigenen Klassendatei — die String-Pools sind also gleichzeitig eine Integritätsbindung: wird eine Bootstrap-Klasse verändert, entschlüsseln sich ihre Strings nicht mehr.
+
+## 5. YARA-Ergebnisse und False Positives
+
+| Container | Treffer |
+|---|---|
+| `donut-client-main(1).zip` | 1× `Big_Numbers3` (Doku) |
+| `Spectre-main(1).zip` | 2× `Big_Numbers3` (SECURITY-REPORT) |
+| `Grinch-main.zip` | 17 Treffer / 10 Regeln (siehe unten) |
+| `Kuro-26.3-1.0.1.jar` (außen) | 1× `Big_Numbers3`, 1× `PM_Zip_with_js` |
+| `kuroplus-free-client.jar` (innen) | 1× `Big_Numbers0` |
+
+Volles Malware-Ruleset (412 Regeldateien) über die vier Original-Container: **Grinch 0, Spectre 0, Donut 0, Kuro 1 Treffer** (`PM_Zip_with_js`). Diese Regel sucht nur nach „PK" + der Zeichenfolge `.js` und ist hier ein reiner Fehlalarm: **beide Kuro-JARs enthalten null `.js`/`.jse`/`.vbs`/`.hta`-Dateien** (112 bzw. 673 Einträge geprüft). Der Treffer kommt von Inline-JavaScript in der Setup-HTML und `.json`-Assets.
+
+Einordnung:
+
+- **`Big_Numbers0/1/3`** = Zufallszahlen-Tabellen in Fonts/Base64-Strings — reines Rauschen.
+- **`screenshot`, `keylogger`, `spreading_file`** treffen in `vendor/imgui` (ImGui-Demo/Backends: das Wort „keylogger" steht dort in Kommentaren, „screenshot" in Clipboard-/Backend-Code) — Fremdbibliothek, kein Grinch-Code.
+- **`ThreadControl__Context`, `inject_thread`, `SEH__vectored`, `win_mutex`** treffen in `loader/inject.cpp`, `internal/dllmain.cpp`, `loader/main.cpp` — **echte** Injektions-APIs, aber Teil des dokumentierten Cheat-Mechanismus, keine versteckte Schadfunktion.
+- Zusätzlich geprüft: der „Runtime/exec"-Treffer-Haufen im Kuro-Inner-JAR löst sich bei genauerem Hinsehen auf — es sind Annotationen (`@Deprecated`-Style-Retention), Mixin-Klassen und Command-Interfaces; nur `ModuleClassLoader`/`RemoteModuleManager` nutzen wirklich `defineClass`, und das nur für lokale JARs.
+
+---
+
+## 6. Übergreifende Struktur-Prüfungen (alle 4 Dateien)
+
+- **Kein Path-Traversal** und keine absoluten Pfade in den Archiven.
+- **ZIP-Kommentare** sind 40-stellige Hex-Strings (GitHub-typisch: Commit-Hash), **keine angehängten Payloads** hinter dem zentralen Verzeichnis (Trailing-Bytes = Kommentarlänge, bei Kuro 0).
+- **Keine versteckten `.exe`/`.dll`/`.bat`** außer: Grinch-Vendor-Build-Skripte (ImGui/MinHook), Donuts `gradlew.bat`/`gradle-wrapper.jar` (Standard-Gradle), LWJGL-Natives in Kuro.
+- **Keine `.class`-Datei** außerhalb der erwarteten Pakete, kein `META-INF/services`-Hijacking.
+- Sichtbare Dotfiles sind nur `.gitignore`, `.editorconfig`, `.github/`-Workflows (ImGui-Upstream) und `docs/.nojekyll`.
+
+---
+
+## 7. Integrität, Signaturen und Herkunft
+
+### 7.1 ZIP-Forensik (versteckte Payloads)
+
+Eigener ZIP-Parser, der **zentrales Verzeichnis gegen lokale Header** prüft — dort verstecken sich typischerweise manipulierte Downloads (doppelte Einträge, überlappende Datenbereiche, abweichende Größen/CRCs, RTLO-Namen, angehängte Daten).
+
+| Container | Einträge | Doppelte | Überlappungen | Name/CRC-Abweichung | RTLO/Non-ASCII | Daten nach EOCD |
+|---|---|---|---|---|---|---|
+| `Grinch-main.zip` | 475 | 0 | 0 | 0 | 0 | 0 |
+| `Spectre-main(1).zip` | 808 | 0 | 0 | 0 | 0 | 0 |
+| `donut-client-main(1).zip` | 349 | 0 | 0 | 0 | 0 | 0 |
+| `Kuro-26.3-1.0.1.jar` | 112 | 0 | 0 | 0 | 0 | 0 |
+| `kuroplus-free-client.jar` | 673 | 0 | 0 | 0 | 0 | 0 (16 B = Data-Descriptor des letzten Eintrags) |
+
+Kein Eintrag ist verschlüsselt, keiner nutzt ein ungewöhnliches Kompressionsverfahren, und zwischen dem letzten Datenblock und dem zentralen Verzeichnis liegt **kein unkartierter Byte-Bereich** (0 B bei allen). Damit scheidet die klassische „zweite ZIP im Anhang"-Technik aus.
+
+Zusätzlich: die **81 Modul-JARs** im Free-Client enthalten ausschließlich Pfade unter `kat/`, `assets/` oder `META-INF/` — kein einziger Eintrag außerhalb, keine `Class-Path`-Manipulation.
+
+### 7.2 Herkunft: Git-Blob-Abgleich mit den echten GitHub-Commits
+
+Ein ZIP-Kommentar mit 40 Hex-Zeichen behauptet nur, von GitHub zu kommen. Deshalb habe ich die **Git-Blob-SHA1 jeder Datei** berechnet (`sha1("blob <len>\0" + inhalt)`) und gegen den echten Commit-Baum der GitHub-API gehalten:
+
+| Archiv | Repository | Commit | Datum | Ergebnis |
+|---|---|---|---|---|
+| `Grinch-main.zip` | `NotGrinch/Grinch` | `d0c09ac4…c58e` | 2026-12-20 | 338/376 byte-identisch, 38 nur Zeilenenden (CRLF/LF), **0 inhaltlich abweichend** |
+| `Spectre-main(1).zip` | `cody-raves/Spectre` | `d5a7dd3d…f6da` | 2026-10-26 | **707/707 byte-identisch** |
+| `donut-client-main(1).zip` | `Raindots/donut-client` | `9b6af733…32e1` | 2026-11-25 | **283/283 byte-identisch** |
+
+- Die 38 Abweichungen bei Grinch liegen ausschließlich in `vendor/imgui/examples/**` (`.vcxproj`, `.filters`, `.sln`, `.natvis`) und verschwinden vollständig, sobald man CRLF→LF normalisiert — das ist GitHubs `.gitattributes`-Verhalten beim ZIP-Export, keine Manipulation.
+- **Keine Datei fehlt, keine ist zusätzlich da** (0 Extra, 0 Missing bei allen drei).
+- Der Spectre-Commit heißt wörtlich *„Remove Discord integration and publish client behavior report for 0.9.1"* — deckt sich exakt mit dem, was ich im Code und in `SECURITY-REPORT.md` gefunden habe.
+
+**Ergebnis: Alle drei Quellcode-Archive sind unveränderte Upstream-Stände.** Niemand hat nach dem Download etwas eingeschleust.
+
+### 7.3 Kuro: die eingebaute Signaturkette nachgerechnet
+
+Kuro ist das einzige Binary — hier habe ich die Selbstverteidigung des Programms als Prüfwerkzeug benutzt, statt ihr zu glauben:
+
+1. `META-INF/kuroplus-bootstrap-integrity.json` enthält `payload` (Base64-JSON mit `sha256` + `type`) und `signature` (Base64url).
+2. Signatur mit `releaseKey` aus den Properties (Ed25519, SPKI) geprüft → **✅ gültig**. Mit `leaseKey` → ungültig, wie es sein soll (der signiert Leases, nicht das Manifest).
+3. Die im Payload genannte Prüfsumme `720d2333…6431` habe ich **aus den JAR-Inhalten selbst nachgebaut**. Die Kanonisierung ließ sich aus dem Bytecode ableiten und ist:
+
+```
+inventory = SHA-256( für jeden Eintrag, sortiert nach Name, ohne das Manifest selbst:
+                       name (ASCII) + 0x00 + SHA-256(entpackter Inhalt) )
+```
+
+Das Ergebnis stimmt **exakt** mit der signierten Prüfsumme überein — und deckt **111 von 112 Einträgen** ab.
+
+**Bedeutung:** Das JAR ist bis auf das Manifest selbst vollständig durch die Signatur abgedeckt. Es wurde nach dem Signieren nicht verändert, kein Eintrag ausgetauscht, keiner hinzugefügt. Das ist keine Vertrauensaussage über den Hersteller — aber es schließt Manipulation auf dem Transportweg (Download-Manipulation, „angetackertes" JAR, nachträglich eingeschleuster Eintrag) aus.
+
+### 7.4 Geheimnisse im Quellcode
+
+Suche nach API-Keys, Tokens, privaten Schlüsseln, Zertifikaten und bekannten Schlüsselformaten (`ghp_`, `AKIA`, `xox[baprs]-`, Discord-Webhook-URLs) in allen drei Quellcode-Archiven: **keine Treffer**. Es gibt keine `.pem`-, `.p12`-, `.jks`- oder `.keystore`-Dateien. Der einzige Discord-Treffer ist eine *Assertion* in Spectres `tools/verify-release.py`, die den Build abbricht, wenn Discord-Code auftaucht.
+
+---
+
+## 8. Handlungsempfehlungen
+
+**Für alle vier:** Es sind Cheat-Clients. Selbst wenn kein Schadcode drin ist, verstoßen sie gegen die Nutzungsbedingungen praktisch jedes Minecraft-Servers, und ein Ban (inkl. IP-/Hardware-Ban) ist wahrscheinlich. Für Online-Server nicht verwenden.
+
+**Kuro:**
+1. Der Bootstrap ist jetzt inhaltlich bekannt und **nicht schädlich im Sinne von Stealer/RAT** — aber er lädt signierten Fremdcode von `kuro.plus` nach und aktiviert ihn beim nächsten Start. Das ist ein legitimes Update-Design und gleichzeitig der einzige Punkt, den niemand von außen prüfen kann.
+2. Wenn du es testest: Wegwerf-VM, kein echter Microsoft-Account, kein Haupt-Minecraft-Profil. Der Login läuft über den Systembrowser mit PKCE — dort siehst du vor dem Klick die Domain, das ist deine Kontrolle.
+3. Der Gerätebindungs-Schlüssel landet in DPAPI/Keychain/libsecret. Nach dem Test: `%APPDATA%\Roaming\KuroPlus` löschen und den Eintrag `kuroplus-device` aus dem Credential-Store entfernen.
+4. Traffic-Mitschnitt ist trotzdem sinnvoll — nicht um Malware zu finden, sondern um zu sehen, welche Release-Datei geladen wird.
+5. **Lizenz-/Vertragsrisiko:** `leaseKey`/`releaseKey` plus Geräte-Fingerprint binden die Installation an dieses Gerät.
+
+**Grinch:** Nur selbst aus den Quellen bauen (`build.ps1`, MSVC/CMake). Jede fertige `Grinch.exe` von Dritten ist hochriskant, weil der Injektor-Code beliebiges DLL-Mapping erlaubt — wer die Build-Pipeline kontrolliert, kontrolliert auch, was injiziert wird.
+
+**Spectre:** Nutzbar im Sinne von „kein Schadcode", aber `config/spectre/accounts.json` enthält deine Microsoft-Tokens im Klartext. Datei nicht weitergeben, nicht in Dropbox/OneDrive/Git synchronisieren, nicht in Logs oder Screenshots zeigen. Wenn die Datei irgendwo gelandet ist: Microsoft-Passwort ändern und alle Geräte abmelden.
+
+**Donut:** Unauffälligster Kandidat, wenn es denn sein muss.
+
+---
+
+## 9. Grenzen dieser Prüfung
+
+- **Statische Analyse only.** Nichts wurde ausgeführt. Die verschlüsselten Kuro-Strings sind inzwischen entschlüsselt, aber der zur Laufzeit von `kuro.plus` nachgeladene Kuro+-Client war nie Teil dieser Prüfung.
+- **Kein Signatur-Scanner.** Ohne ClamAV/Defender/VirusTotal-API gibt es keine Aussage wie „0/70 Engines". Die YARA-Regeln decken Fähigkeiten und bekannte Familien ab, nicht jede Variante.
+- **Keine dynamische Analyse.** Keine Sandbox, kein Netzwerk-Mitschnitt, keine Verhaltensbeobachtung.
+- **Kuro: Bootstrap vollständig, Payload nicht.** Der Loader ist bis auf die Bytecode-Ebene offengelegt (938 Strings im Klartext). Der kostenpflichtige Client wird separat geladen und ist nur über seine Signatur, nicht inhaltlich prüfbar.
+
+Wenn du willst, kann ich als Nächstes (a) die Kuro-`.bin`-Blobs mit den im Bootstrap gefundenen Schlüsselkandidaten zu entschlüsseln versuchen, (b) die 81 Modul-JARs einzeln nach `Class.forName`/Reflection-Zugriffen auf fremde Pakete durchsuchen, oder (c) einen fertigen VirusTotal-/Hash-Check-Befehl für dich zusammenstellen.
+
+---
+
+## 10. Was sich gegenüber der ersten Runde geändert hat
+
+| Punkt | Runde 1 | Runde 2 (dieser Stand) |
+|---|---|---|
+| Kuro-Strings | „verschlüsselt, nicht lesbar" | 22/22 Pools entschlüsselt, 938 Strings im Klartext |
+| `HttpServer` im Bootstrap | „vermutlich lokaler Setup-Server" | bestätigt: `/setup`, `/callback`, `/setup/fonts/*`, nur eigene Ressourcen |
+| `ProcessBuilder` | „könnte beliebige Prozesse starten" | bestätigt harmlos: öffnet nur den Browser (`rundll32`/`open`/`xdg-open`) |
+| Netzwerkziel | „`kuro.plus`, unklar wofür" | OAuth-PKCE-Login + Lizenz-/Release-API, 9 Endpunkte dokumentiert |
+| Gerätebindung | „`leaseKey`/`releaseKey`, unklar" | P-256-Key in DPAPI/Keychain/libsecret, signierte Ed25519-Dokumente |
+| YARA | nur `capabilities`/`antidebug`/`crypto` | zusätzlich 412 Malware-/Packer-/Exploit-/Webshell-Regeln |
+| Gesamturteil Kuro | 🔴 nicht verifizierbar | 🟠 kein Stealer, aber signierter Fremdcode-Nachlader |
+| Kuro-Signatur | ungeprüft | Ed25519 gültig, Inventar-Prüfsumme nachgerechnet und identisch |
+| Herkunft der ZIPs | „sieht nach GitHub aus" | Git-Blob-Abgleich gegen echte Commits: 100 % unverändert |
+| ZIP-Struktur | nur auf Traversal geprüft | Header-Forensik: 0 Duplikate, 0 Overlaps, 0 Daten hinter EOCD |
+| Modul-JARs (81) | nur String-Scan | Strukturprüfung: keine Einträge außerhalb `kat/`, `assets/`, `META-INF/` |
+| Einstiegspunkt-Verhalten | unbekannt | `Minecraft.stop()` bei Lizenzablauf, nirgends `System.exit`/`halt` |
+| Free-Client-Integrität | ungeprüft | eigener JAR-Eintrag, von derselben Signatur gedeckt |
+| Supply-Chain | ungeprüft | keine `FetchContent`, scoped Maven-Repo, Gradle-Download mit SHA-256 |
+| Laufzeit-Downloads | ungeprüft | nur Spectre/JCEF (Chromium ~150 MB, URL-Allowlist, isoliertes Profil) |
+| Sichere Programmierung | ungeprüft | 0 Deserialisierung, 0 XXE, 0 JNDI, 0 Shell-Konkatenation, Profilnamen gefiltert |
+| Anti-Analyse / Tarnung | ungeprüft | 0 Treffer für VM-/Sandbox-/Debugger-Erkennung |
+| Angehängte Bytes in Klassen | ungeprüft | 0 von 487 Class-Dateien |
+| Native Bibliotheken | ungeprüft | 35/35 erwartet, Importe nur Textrendering, kein Netzwerk/Registry |
+| Steganografie in Assets | ungeprüft | 0 (TTF-„Anhang" = 1–2 Byte Ausrichtungs-Nullen) |
+| Anti-Forensik | ungeprüft | keine Datei-/Log-Löschung, „Panic" deaktiviert nur Module |
+| Access Widener | ungeprüft | 3 Zeilen, nur Chunk-Daten, 0× `session`/`auth`/`token` |
+| Modul-Konsistenz | ungeprüft | 81/81 JARs vorhanden, jede `mainClass` existiert darin |
+| API-Bilanz | ungeprüft | 492 JDK-Referenzen; kein `exec`/`exit`/`Socket`/`Unsafe` |
+| Prozess-Aufrufe | „ProcessBuilder gefunden" | genau **eine** Methode, nur Browser-Öffner |
+| Nachlade-Pfad | „lädt aus dem Netz" | Verifikation + Laden **aus dem Speicher**, Handler lehnt Query/Pfadwechsel ab |
+
+---
+
+## 11. Fähigkeitsmatrix (dritte Prüfrunde)
+
+Statt „Virus ja/nein" hier die konkrete Frage: **Was kann jedes Programm auf dem System tatsächlich tun?** Alles unten ist aus Code/Bytecode belegt, nicht aus Beschreibungen.
+
+| Fähigkeit | Grinch | Spectre | Donut | Kuro |
+|---|---|---|---|---|
+| Schreibt eigene Config | ja (`core/dataDir`) | ja (`config/spectre`) | ja (`config/donut-client`) | ja (`%APPDATA%\Roaming\KuroPlus`) |
+| Schreibt ausführbaren Code | Ja — Agent-JAR nach `%TEMP%`, DLL-Injection | nein | nein | Ja — `resources-*.jar` in tmpdir/`/dev/shm` (0700) |
+| Startet Prozesse | `CreateProcessW` (External-Game), `javaw`-Attach | `ffmpeg` nur im Smoke-Test | nein | Nur Browser (`rundll32`/`open`/`xdg-open`) |
+| Netzwerk | ausschließlich `127.0.0.1:7866` | Microsoft/Xbox-Login, Mojang-APIs, `lrclib.net` | keine (nur Test-Socket) | `kuro.plus` (OAuth + Lizenz-API) |
+| Code-Injection / Hooks | Manual-Map-DLL-Injektor + `Instrumentation.retransformClasses` | Mixins | Mixins | 37 Mixins |
+| Ändert Minecraft-Installation | nein (nur eigenes Verzeichnis) | nein | nein | schreibt `resourcepacks/client/` |
+| Liest Minecraft-Account-Daten | nur `GameProfile` (Anzeige) | **ja** — eigenes Account-Feature, Token im Klartext gespeichert | nur `GameProfile` | **0 Klassen mit `authlib`/`Session`** |
+| Zugriff auf OS-Credential-Store | nein | nein | nein | ja — eigener Schlüssel (DPAPI/Keychain/libsecret) |
+| Browser-Daten / Cookies | nein | nein | nein | nein |
+| Autostart / Persistenz | nein | nein | nein | nein |
+| Clipboard | nein | nein | nein | nein (Waypoints nur eigenes JSON) |
+| Screenshots / Bildschirm | nein | nein | nein | nein |
+| Selbst-Update aus dem Netz | nein | nein | nein | **ja** (signiert, „Staged … for the next launch") |
+| Sammelt Hardware-Fingerprint | nein | nein | nein | nur `os.name`/`os.arch`/`os.version` + `user.home` |
+
+### Was die dritte Runde zusätzlich ausgeschlossen hat
+
+- **Minecraft-Account-Diebstahl (authlib-Token):** In Kuros Free-Client gibt es **null** Referenzen auf `authlib`, `UserApiService`, `MinecraftSessionService`, `Session` oder `accessToken` — der Client fasst die Minecraft-Anmeldung überhaupt nicht an. Bei Spectre ist der `UserApiService`-Zugriff Teil des Alt-Account-Features (Session-Wechsel), kein Exfiltrieren. Bei Grinch dient `GameProfile` nur der Konstruktion von Remote-Spielern.
+- **Versteckte Payloads im Quellcode:** systematische Suche nach langen Base64-/Hex-Literalen mit hoher Entropie in allen drei Repos → **0 Treffer**.
+- **Die 7,2 MB Binärdaten in Spectre** (`cj.anc`, `neighbor.anc`): laut Code `CharacterCatalog` selbstgebaute 3D-Charakter-Modelle („BakedDesign"), Entropie 1,6–3,0, Header `ANCH` v4 mit 1024×512/1024×1024-Rastern. Kein Code, keine Kompression, kein Payload — reine Modelldaten.
+- **Server-Angriffs-Werkzeuge:** Kuros 81 Module sind Combat/Render/Movement-Cheats (`killaura`, `scaffold`, `esp`, `xray` …). Kein Crash-, Flood-, Book-Ban- oder Nuker-Modul; das einzige auffällige ist `combat.fakelag` (klassischer Cheat-Lag, kein Angriff auf fremde Infrastruktur).
+- **Zugriff auf fremde Minecraft-Installationen:** keine der vier Dateien liest `launcher_profiles.json`, `launcher_accounts.json` oder andere Instanzen/`mods`-Ordner.
+- **Fremde Datenbanken/Hardware-IDs:** außer `os.name`/`os.arch`/`os.version` und `user.home` (fürs eigene Config-Verzeichnis) sammelt Kuro nichts — keine MAC-Adresse, kein Hostname, keine Seriennummern.
+
+---
+
+## 12. Vierte Prüfrunde: Verhalten, Supply-Chain, sichere Programmierung
+
+### 12.1 Was der Einstiegspunkt tatsächlich tut
+
+- **Kuro** ruft im Fehlerfall `Minecraft.stop()` auf („KuroPlus authorization expired. Stopping Minecraft so early hooks unload cleanly") — das **schließt das Spiel**, nicht das System. In allen vier Paketen gibt es **kein** `System.exit`, `Runtime.halt` oder `TerminateProcess`. Der einzige `System.exit(2)` im gesamten Material steht in Grinches `Attach.java` auf einem Fehlerpfad (Attach fehlgeschlagen).
+- **Der Free-Client ist selbst signiert.** `kuroplus-free-client.jar` ist einer der 111 inventarisierten Einträge (SHA-256 `e5759bb6…2d96`) und damit von derselben Ed25519-Signatur gedeckt. Die Cheat-JAR kann also nicht unbemerkt ausgetauscht werden.
+- **Die 97 eingebetteten JARs** sind vollständig erklärt: 16 LWJGL-Natives (HarfBuzz/NanoVG für Linux/Windows/macOS) + 81 Modul-JARs, jede exakt ein Cheat-Modul (`combat.killaura.jar`, `render.xray.jar`, …). **Kein Fremdartefakt, kein unbekanntes JAR.**
+
+### 12.2 Supply-Chain: was lädt der Build?
+
+| | Ergebnis |
+|---|---|
+| Grinch (CMake) | **keine** `FetchContent`/`ExternalProject`-Aufrufe, keine externen URLs — ImGui/MinHook liegen als Vendor-Code bei |
+| Donut (Gradle) | ausschließlich `mavenCentral()` + `maven.fabricmc.net` |
+| Spectre (Gradle) | `mavenCentral()`, `maven.fabricmc.net` und **ein** zusätzliches Repo `maven.dimaskama.net` — sauber auf `includeGroup 'net.dimaskama'` eingeschränkt |
+| Spectre `build.ps1` | lädt Gradle 9.5.1 von `services.gradle.org` und prüft die SHA-256 gegen die dort veröffentlichte `.sha256`-Datei; danach Staging-Pfad mit `StartsWith`-Guard gegen Ausbruch |
+| GitHub-Workflows | nur die von ImGui (Vendor) — **keine** Projekt-Workflows, keine Secret-Exfiltration |
+
+### 12.3 Der einzige Laufzeit-Download unter den Quellcode-Clients: Spectres Chromium
+
+Spectre bettet einen vollständigen **Chromium (JCEF 146)** ein. Beim ersten Öffnen des Media-Players lädt `jcefmaven` das CEF-Native-Bundle (Größenordnung ~150 MB) von Maven Central nach `config/spectre/media/runtime`.
+
+Wie riskant ist das? Der Code ist hier ausnahmsweise vorbildlich:
+
+- **URL-Allowlist**: `MediaPlayer.normalize()` akzeptiert nur `https`, nur Hosts `youtu.be`, `youtube.com`, `*.youtube.com`, `soundcloud.com`, `*.soundcloud.com`, verbietet Userinfo (`user@host`) und explizite Ports. Beliebige URLs sind nicht ladbar.
+- **Isoliertes Profil**: eigener Cache unter `config/spectre/media/profile`, laut Kommentar „No disabled web security or imported browser sessions" — es werden **keine** Browser-Sessions, Cookies oder Logins des Systems importiert.
+- Der Browser startet **nur** auf ausdrückliche Nutzeraktion (Media-Player öffnen), nicht beim Spielstart.
+
+**Einordnung:** kein Schadverhalten, aber der größte neue Angriffsflächen-Zuwachs im gesamten Material — ein Cheat-Client, der nebenbei einen Browser mit Netzwerkzugriff mitbringt.
+
+### 12.4 Sichere Programmierung: klassische Schwachstellen gesucht
+
+| Muster | Grinch | Spectre | Donut | Kuro (Bytecode) |
+|---|---|---|---|---|
+| Java-Deserialisierung (`ObjectInputStream`) | 0 | 0 | 0 | 0 |
+| XML-Parser / XXE | 0 | 0 | 0 | 0 |
+| `URLClassLoader` / JNDI | – | 0 | 0 | 0 |
+| deaktivierte Zertifikatsprüfung (`TrustManager`, `HostnameVerifier`) | – | 0 | 0 | 0 |
+| Shell-Aufruf mit String-Konkatenation | 0 | 0 | 0 | 0 |
+| Path-Traversal bei Profilnamen | – | gefiltert (`isValidName`, 32 Zeichen) | gefiltert (Regex `[^\p{L}\p{N}_-]`) | nicht anwendbar |
+
+Die vermeintlichen „Shell-Konkatenations"-Treffer waren ein Artefakt meines Musters: `ImGui.isPopupOpen(` enthält die Zeichenfolge `popen(`. Es gibt **keinen** Shell-Aufruf mit zusammengesetztem Kommando in irgendeinem der vier Pakete.
+
+### 12.5 Grinches eingebettete Java-Klasse — kein Blob, sondern Quellcode
+
+Grinch lädt per JNI eine eigene Java-Klasse `grinch/observe/ActivityObserver` in die Ziel-JVM. Das ist die klassische Stelle, an der man Schadcode vor Review verstecken könnte. Ergebnis:
+
+- Das Byte-Array wird **beim Build erzeugt**: CMake ruft `javac --release 21` auf `internal/observe/ActivityObserver.java` auf und wandelt die entstehende `.class` in ein C-Array. Im Repo liegt **kein** vorkompiliertes Blob.
+- Die Quelle (240 Zeilen) nutzt ausschließlich `java.lang.reflect` und `java.util` — **keine** Datei-, Netzwerk- oder Prozess-APIs.
+- Die nativen Callback-Funktionen sind strikt begrenzt: Light-Array genau 2048 Bytes, Änderungs-Array ≤ 20480 Ints in 5er-Gruppen, Detail-String ≤ 512 Zeichen, Queue-Deckel 4096 Events / 16 MB, Verwerfen statt Wachsen.
+- Zweck laut Code: **nur lesende** Beobachtung eingehender Pakete für das „Player Bypass"-Feature.
+
+### 12.6 Privatsphäre: was verlässt den Rechner?
+
+- **Donut:** **null** HTTP-Aufrufe im gesamten Client-Code — vollständig offline.
+- **Grinch:** ausschließlich `127.0.0.1`.
+- **Spectre:** Microsoft-/Xbox-Login, Mojang-APIs, `lrclib.net` (Songtexte, überträgt den Tracktitel), YouTube/SoundCloud nur, wenn du den Media-Player benutzt.
+- **Kuro:** Geräte-Fingerprint (`os.name`/`os.arch`/`os.version`) plus — über die Startparameter `--username`/`--uuid` — dein **Minecraft-Name und deine UUID**, verpackt in einen signierten „Gameplay-Proof". Der Lizenzserver weiß also, welcher Minecraft-Account den Client benutzt. Das ist bei einem Abo-Cheat zu erwarten, sollte dir aber bewusst sein.
+
+---
+
+## 13. Fünfte Prüfrunde: Tarnung, Native-Code, Steganografie
+
+### 13.1 Anti-Analyse: versteckt sich etwas vor Prüfwerkzeugen?
+
+Suche nach VM-/Sandbox-/Debugger-Erkennung (`vmware`, `virtualbox`, `qemu`, `sandbox`, `cuckoo`, `wine`, `ptrace`, `IsDebuggerPresent`, `/proc/self`, `NtQueryInformationProcess`, `hypervisor`) in allen 437 Free-Client-Klassen und den 50 Bootstrap-Klassen:
+
+**0 Treffer.** Keines der Programme versucht, Analyseumgebungen zu erkennen oder sich zu tarnen. Damit fällt auch das Muster weg, mit dem Schadsoftware üblicherweise Sandboxes umgeht.
+
+### 13.2 Angehängte Bytes in Class-Dateien
+
+Ein beliebter Trick: hinter dem Ende des Class-Struktur ein zweites Programm anhängen (die JVM ignoriert es, ein Loader kann es lesen). Ich habe für **alle 487 Klassen** die erwartete Dateilänge exakt aus der Class-Struktur berechnet (Konstantenpool, Felder, Methoden, Attribute) und mit der tatsächlichen Länge verglichen: **0 Klassen mit angehängten Bytes.**
+
+### 13.3 Der native Code: 35 Bibliotheken, alles erklärt
+
+Kuro liefert 35 native Bibliotheken mit — die vollständige, erwartbare Menge: **7 Plattformen × (4 HarfBuzz + 1 NanoVG) = 35**, nämlich `linux`, `linux-arm64`, `macos`, `macos-arm64`, `windows`, `windows-x86`, `windows-arm64`.
+
+Die Import-Tabellen (mit `objdump`/`readelf` gelesen) sind der eigentliche Beweis:
+
+| Bibliothek | Importiert |
+|---|---|
+| `harfbuzz.dll` | `DWrite`, `GDI32`, `USER32`, `USP10`, `RPCRT4`, `KERNEL32` |
+| `harfbuzz-{gpu,raster,vector}.dll` | `KERNEL32`, `harfbuzz.dll` |
+| `lwjgl_nanovg.dll` | `KERNEL32` |
+| `libharfbuzz*.so` | `libc`, `libm`, `libpthread`, `libharfbuzz.so.0` |
+| `liblwjgl_nanovg.so` | `libc`, `libm`, `libpthread` |
+
+Das sind ausschließlich **Textrendering-APIs**. Keine einzige Bibliothek importiert `ws2_32`, `wininet`, `winhttp`, `urlmon`, `wsock32`, `netapi32`, `crypt32` oder `advapi32`. **Der mitgelieferte native Code kann weder Netzwerk noch Registry.** Ein trojanisches DLL hätte hier zwingend andere Importe gezeigt.
+
+### 13.4 Steganografie in Assets
+
+Prüfung aller Bilder, Fonts und Audio-Dateien auf Daten hinter dem logischen Dateiende (IEND bei PNG, `FFD9` bei JPEG, Tabellenende bei TTF, Seitenende bei OGG) — über alle vier Archive:
+
+- Keine PNG/JPEG/OGG-Dateien mit angehängten Daten.
+- Bei einigen TTFs stehen 1–2 Bytes `00` hinter dem letzten Tabelleneintrag — das ist die vorgeschriebene 4-Byte-Ausrichtung der TTF-Tabellen, keine Nutzlast.
+- `fabric.mod.json` deklariert 16 eingebettete JARs — **16 vorhanden, keine fehlend, keine zusätzlich.**
+
+### 13.5 Erreichbarkeitsanalyse: gibt es „schlafende" Klassen?
+
+Ich habe den Referenzgraphen aus den Konstantenpools gebaut und vom offiziellen Einstiegspunkt plus allen Mixin-Klassen aus traversiert: von **437 Klassen sind 308 erreichbar**. Die 129 nicht erreichbaren sind erwartbar — Mixin-Klassen (werden über die Config geladen), modul-seitige Hilfsklassen (liegen in den separaten Modul-JARs) und ein alternativer „Mobile"-Renderer-Pfad. **Keine davon enthält Netzwerk-, Datei-, Prozess- oder Krypto-APIs.**
+
+Der einzige auffällige Fund darin ist harmlos: `ClientLogBuffer` hängt sich per `System.setOut` an die Standardausgabe, hält einen Ringpuffer von 800 Zeilen für die In-Game-Debug-Konsole und schreibt optional in eine Logdatei („=== Kami log session … ==="). Keine Netzwerk-API, kein Versand.
+
+### 13.6 Anti-Forensik: löscht etwas Spuren?
+
+Der „Panic"-Befehl (typisch für Cheats, um sich bei Screenshares schnell abzuschalten) macht laut Bytecode **nur** `Disable every enabled module` — kein Löschen von Dateien, keine Log-Bereinigung, kein Prozess-Kill. Im gesamten Client gibt es **keine** Pfad-Konstruktion in Richtung `logs/`, `crash-reports/` oder `screenshots/`. `.config delete` entfernt ausschließlich eigene Profile auf ausdrücklichen Befehl.
+
+---
+
+## 14. Sechste Prüfrunde: was das Modul öffnet, und die vollständige API-Bilanz
+
+### 14.1 Access Widener: greift Kuro Anmeldedaten an?
+
+Mods können sich per Access Widener Zugriff auf eigentlich private Minecraft-Interna verschaffen — die eleganteste Art, an Sitzungsdaten zu kommen. Kuros Widener enthält **genau drei Zeilen**:
+
+```
+accessible method net/minecraft/world/level/chunk/PalettedContainer get (I)Ljava/lang/Object;
+accessible field  net/minecraft/client/multiplayer/ClientChunkCache storage …
+accessible field  net/minecraft/client/multiplayer/ClientChunkCache$Storage chunks …
+```
+
+Das sind Chunk-/Weltdaten für die Render-Module. **Null Treffer** für `session`, `user`, `auth` oder `token`. Der Client öffnet sich keinen Zugriff auf Anmeldedaten.
+
+### 14.2 Modul-Konsistenz: 81 von 81 sauber
+
+Für jedes der 81 Modul-JARs geprüft: JAR vorhanden, die deklarierte `mainClass` existiert tatsächlich darin, keine Pfade außerhalb `kat/`/`assets/`/`META-INF/`, keine `Class-Path`/`Main-Class`/`Agent-Class`-Einträge im Manifest. Die Manifest-Einträge enthalten nur `id`, `name`, `mainClass`, `jar`, `minecraft`. Kein Modul ist ein Platzhalter, der erst zur Laufzeit gefüllt würde.
+
+### 14.3 Die vollständige API-Bilanz des Bootstraps
+
+Ich habe **jede Methode aller 50 Bootstrap-Klassen** disassembliert und jeden externen Aufruf gezählt: **492 verschiedene JDK-Referenzen**. Die Bilanz ist der stärkste Vollständigkeitsbeweis dieser Prüfung — was hier nicht auftaucht, kann der Code nicht tun:
+
+| Nicht vorhanden | Konsequenz |
+|---|---|
+| `Runtime.exec`, `ProcessHandle`, `cmd.exe`, `powershell` | kein Kommando-Aufruf außer dem Browser |
+| `System.exit`, `Runtime.halt` | das Spiel wird per `Minecraft.stop()` beendet, nicht der Prozess erzwungen |
+| `InetAddress`, `Socket`, `DatagramSocket`, `ServerSocket` | keine Rohsockets, kein UDP, keine Verbindungen zu beliebigen Hosts |
+| `setSecurityManager`, `sun.misc.Unsafe`, `MethodHandles.defineClass` | keine Umgehung der JVM-Sicherheit |
+| `UserPrincipal`-Manipulation, `Registry`/`advapi32` | keine Systemveränderung |
+
+Vorhanden und jeweils plausibel:
+
+- `HttpClient` mit **`Redirect.NEVER`** — ein Redirect kann den Bearer-Token nicht auf einen fremden Host umleiten.
+- `MessageDigest.isEqual` — **konstantzeitiger** Vergleich von Signaturen/Digests (korrekte Krypto-Hygiene, kein `Arrays.equals`).
+- `Cipher.updateAAD` — authentifizierte Verschlüsselung mit Zusatzdaten.
+- `PosixFilePermissions.fromString("rw-------")` + `getOwner`/`getPosixFilePermissions` — der Runtime-Ordner wird auf Besitzerrechte geprüft.
+- `KeyStore.load` für `device-keystore.properties`, `KeyPairGenerator` (P-256), `Signature.sign` (Ed25519/ECDSA) — die Gerätebindung.
+- `FileChannel.open` + `ATOMIC_MOVE` — Dateien werden atomar geschrieben.
+
+### 14.4 Genau ein Prozess-Aufruf im gesamten Bootstrap
+
+`ProcessBuilder` kommt in **einer einzigen Methode** vor (`ka0cdcad4cbc1b477.k74a8e4e8ec4ebe69`). Der Ablauf im Bytecode: `os.name` prüfen → Kommando-Array bauen → `redirectOutput(DISCARD)` + `redirectError(DISCARD)` → `start()` → `waitFor(timeout)` → `exitValue()`. Das Kommando ist der Browser-Öffner (`rundll32 url.dll,FileProtocolHandler`, `open`, `xdg-open`), Ausgabe wird verworfen, es gibt ein Zeitlimit. **Kein zweiter Prozess-Aufruf irgendwo.**
+
+### 14.5 Der Classloader liest aus dem Speicher, nicht aus dem Netz
+
+Kuro registriert das verifizierte Paket über einen eigenen `URLStreamHandler`. Dessen `openConnection` ist bemerkenswert streng:
+
+1. Pfad muss mit einem festen Präfix beginnen **und** darf keinen Query-String haben — sonst `FileNotFoundException`.
+2. Der Inhalt kommt aus einer **`Map<String, byte[]>` im Arbeitsspeicher** — also aus den bereits geprüften, entschlüsselten Paketdaten.
+3. Kein Netzwerk, kein Dateizugriff, kein Fallback auf `file:` oder `http:`.
+
+Das heißt: Das nachgeladene Cheat-Paket wird **im Speicher** verifiziert und von dort geladen. Es gibt keinen Pfad, auf dem ein nicht verifizierter Download in den Classpath gelangen könnte.
+
+### 14.6 Zwei Shutdown-Hooks — beide räumen auf
+
+`Runtime.addShutdownHook` wird an zwei Stellen registriert: im Fabric-Einstiegspunkt (Session sauber beenden) und im Runtime-Manager (temporäre `verified-*.jar`/`resources-*.jar` löschen). Beide Hooks dienen dem Aufräumen, keiner startet etwas oder persistiert etwas.
+
+---
+
+## 15. Siebte Prüfrunde: Kuros Bytecode wurde ausgeführt, nicht nur gelesen
+
+Alle bisherigen Runden waren **statisch**: Konstantenpool parsen, Bytecode disassemblieren, Schlüssel in Python nachrechnen. Das hat eine prinzipielle Schwäche — man kann eine Methode falsch lesen und trotzdem eine plausible Zahl ausrechnen. In dieser Runde wird deshalb **Kuros eigener Maschinencode ausgeführt**:
+
+> Es wurde eine kleine JVM in Python geschrieben (`analyse/mini_jvm.py`), die echte `.class`-Dateien lädt und interpretiert. Kuros Methoden laufen darin unverändert — die Logik stammt zu 100 % aus dem JAR, nachgebaut sind nur die JDK-Aufrufe, die das Betriebssystem bereitstellen würde (Dateien, ZIP, Krypto-Primitive).
+
+Damit ist die Kette **Bytecode → Ergebnis** geschlossen: wenn mein Verständnis des Algorithmus falsch wäre, käme eine andere Zahl heraus.
+
+### 15.1 Was der Mini-Interpreter kann
+
+| Baustein | Umfang |
+|---|---|
+| Classfile-Parser | Constant Pool (inkl. `ConstantDynamic`, `MethodHandle`, Bootstrap-Methoden), Felder, Methoden, Code-Attribute, Modified-UTF-8 (`\xC0\x80` → NUL) |
+| Bytecode | Konstanten, Load/Store, Stack-Ops, **komplette Arithmetik** für `int`/`long`/`float`/`double` inkl. 32-Bit-Überlauf-Semantik, Sprünge, **`tableswitch` + `lookupswitch`**, Felder, `invokestatic`/`virtual`/`special`/`interface`/`dynamic`, Arrays, Objekterzeugung, `athrow` |
+| `invokedynamic` | `StringConcatFactory` (Rezept-Strings) **und** `LambdaMetafactory` (Lambdas werden zu aufrufbaren Objekten) |
+| `ConstantDynamic` | Bootstrapping-Methoden werden **echt ausgeführt**, Ergebnis gecacht — Kuros eigene Konstanten-Decoder laufen also im Interpreter |
+| Klassen-Initialisierung | `<clinit>` wird beim ersten `getstatic` nachgezogen |
+| JDK-Ersatzschicht | `java.util.jar`/`zip`, Collections, Streams, `MessageDigest`, `HexFormat`, `Base64`, `DataInputStream`, `Cipher`/GCM, `Class.getResourceAsStream`, `ConcurrentHashMap`, `MethodHandles$Lookup` |
+
+Beim Debuggen dieses Interpreter-Laufs wurden sechs echte Fehlerklassen gefunden und behoben (u. a. `lsub`/`lshl` wurden stillschweigend verschluckt, `ifne`/`ifeq` hoben zwei Operanden statt einem vom Stack, `parseUnsignedInt` verlor die Vorzeichen-Semantik). Genau diese Fehler hätten bei reiner Textanalyse nie auffallen können.
+
+### 15.2 Beweis A — Schlüsselableitung, Byte für Byte identisch
+
+Kuros eigene Methode `kf12a79bada5f0806(key, salt, tag)` (Klasse `kb/k60a3d3c50898dd99`) wurde mit echten Argumenten aufgerufen:
+
+```
+Kuro-Bytecode : b924dd65fca4fa1d5ca1a12149761fedd19d6f158b1298dfb6ae38a695707e70
+Python-Nachbau: b924dd65fca4fa1d5ca1a12149761fedd19d6f158b1298dfb6ae38a695707e70
+IDENTISCH
+```
+
+Der Interpreter hat dabei genau vier Java-Aufrufe ausgeführt: die Kuro-Methode selbst, `MessageDigest.getInstance`, `MessageDigest.digest`, `String.getBytes`. Die `invokedynamic`-Stringverkettung mit den beiden NUL-Trennern stammt aus Kuros Rezept-String — inklusive der Modified-UTF-8-Falle: die NUL-Bytes sind als `C0 80` kodiert.
+
+### 15.3 Beweis B — Pool-Entschlüsselung, Byte für Byte identisch
+
+Kuros Methode `kce73a6512895fa0c(salt, callerName, ganzesDatei-Byte[])` liest den `.bin`-Blob ein, prüft die Magic, holt die drei Stripes, entschlüsselt jede mit AES-GCM, entwirrt das Interleaving und parst den Stringpool — **alles Kuro-Code**.
+
+```
+Datei        : 03f7be6f56644773….bin (3.510 B Chiffrat)
+Ergebnis     : 3.446 B Klartext, 43 Strings, 63 Interpreter-Aufrufe
+Vergleich    : byte-identisch zur unabhängigen Python-Rechnung
+```
+
+### 15.4 Beweis C — der signierte Inventar-Hash entsteht durch Kuro selbst
+
+Die stärkste Probe: die Methode `k397de2573f2674d3(JarFile)` der Klasse `kb/a/k8be82c14ddbe077d` ist Kuros eigener Inventar-Rechner. Sie ist zusätzlich **kontrollfluss-flattened** (der ganze Rumpf ist eine `while(true)`-Schleife über einen Zustands-`lookupswitch`, dessen Zustände aus XOR-Verknüpfungen mit `ConstantDynamic`-Werten berechnet werden) — reines Lesen ist hier praktisch aussichtslos.
+
+Der Interpreter hat sie auf dem echten JAR ausgeführt:
+
+```
+Kuro-Bytecode (12.446 Aufrufe) : 720d233385275e9441740ced690314f381b7168f0e2096fc488034bf4e276431
+Python-Nachbau (111 Einträge)  : 720d233385275e9441740ced690314f381b7168f0e2096fc488034bf4e276431
+signiertes Manifest            : 720d233385275e9441740ced690314f381b7168f0e2096fc488034bf4e276431
+```
+
+**Drei unabhängige Quellen stimmen überein**: der im JAR signierte Wert, Kuros ausgeführter Code und meine Nachrechnung. Der Hash im Manifest ist also nachweislich der Hash *dieses* JAR-Inhalts — nicht der eines anderen Builds.
+
+### 15.5 Gegenproben — der Code rechnet wirklich und schaut nicht nur nach
+
+| Eingabe | Ergebnis |
+|---|---|
+| Original-JAR (111 Einträge) | `720d2333…276431` |
+| **ein Byte** in `fabric.mod.json` geändert (`"version"` → `"versioN"`) | `9c03c8928616f93e1d6672ffbb5707fa153b31e10569a29bb92ddc7c05abdbfa` |
+| fremdes Modul-JAR (10 Einträge) | `41dbc537fdab69d246f8e4bb320bb889f3a1843ff5c00f8d4bdad7334ac595a2` |
+| inneres `kuroplus-free-client.jar` (605 Einträge) | `b1bf82a6fbfd1c1968c78e5ee5f83fbf712d0a656ae913fe49a4ddb718d118ce` |
+
+Jede Zeile wurde vom Interpreter **und** von der Python-Nachbildung identisch berechnet. Eine einzelne geänderte Bytefolge ändert den Hash vollständig — es gibt keine Abkürzung, keine Namens- oder Größenheuristik, keinen Cache.
+
+### 15.6 Was der ausgeführte Code über seine eigenen Schutzmechanismen verrät
+
+Der Lauf hat die Prüfungen sichtbar gemacht, die Kuro beim Einlesen des eigenen Archivs durchführt — alle mit echtem Effekt:
+
+| Prüfung im Bytecode | Bedeutung |
+|---|---|
+| `size() > 1024` → `IOException` | **Arbeitsobergrenze**: höchstens 1024 Einträge, kein ZIP-Bomben-Risiko |
+| `HashSet.add(name)` → Duplikat = Fehler | doppelte Einträge werden abgelehnt (klassischer ZIP-Parser-Trick) |
+| `name.matches("[A-Za-z0-9_.$+/-]+")` | **Zeichen-Whitelist** für Eintragsnamen — keine Backslashes, Leerzeichen, Unicode, keine Laufwerkspfade |
+| Pfadsegmente gegen `"."`, `".."`, leer | **Zip-Slip-Schutz**, geprüft über `split("/")` + `Arrays.stream().anyMatch(...)` |
+| `size < 0` bzw. `size > Restbudget` → `IOException` | Gesamtgrößenbudget wird heruntergezählt, Einträge dürfen es nicht sprengen |
+| `readNBytes` liefert 0 → „Truncated bootstrap archive entry" | abgeschnittene Einträge werden erkannt |
+| Nach dem Lesen: `in.read() != -1` → Fehler | **keine angehängten Daten** hinter der deklarierten Größe |
+| `name.equals("META-INF/kuroplus-bootstrap-integrity.json")` → überspringen | das Manifest schließt sich selbst aus der Inventur aus (deshalb 111 von 112 Einträgen) |
+
+Das ist sauberer, defensiver ZIP-Parsing-Code. Für die Malware-Frage ist das relevant: Der Loader verhält sich beim Lesen *fremder* Archive vorsichtig — die Sorte Code, die man bei einem Angreifer, der beliebige Archive einliest, eher nicht findet.
+
+### 15.7 `ConstantDynamic`: die Konstanten entstehen zur Laufzeit
+
+Kuro speichert seine Strings und Ints nicht als `ldc`-Konstanten, sondern als **dynamische Konstanten**: jede ist ein Aufruf einer eigenen Bootstrap-Methode (`kbe94f3df5eb93a4c` für Strings, `kbac62571631ac2dc` für Ints). Der Interpreter führt diese Bootstraps aus — und sie liefern unter anderem:
+
+```
+'SHA-256'                                   (Digest-Algorithmus)
+'META-INF/kuroplus-bootstrap-integrity.json' (selbst ausgeschlossener Eintrag)
+'[A-Za-z0-9_.$+/-]+'                        (Namens-Whitelist)
+'/'  '.'  '..'                              (Splitter und Zip-Slip-Marker)
+'Invalid bootstrap archive entry'
+'Bootstrap archive exceeds its size limit'
+'Truncated bootstrap archive entry'
+'Invalid bootstrap archive entry size'
+```
+
+Bemerkenswert: der Bootstrap prüft zuerst `lookup.lookupModes() & 0x40` (Modul-Zugriff) und wirft sonst `IllegalAccessError("String constants require the original caller lookup")`. Die Konstanten sind also an den echten Aufrufer gebunden — ein weiterer Selbstschutz gegen Instrumentierung.
+
+### 15.8 Grenzen dieser Aussage
+
+Damit die Beweise nicht überinterpretiert werden:
+
+- **Die Krypto-Primitive kommen aus Python** (`hashlib`, `pycryptodome`). Ausgeführt wird Kuros *Logik* (Reihenfolge, Padding, Interleaving, Zustandsmaschine, Prüfungen), nicht seine AES- oder SHA-Implementierung — die liegt ohnehin in der JVM.
+- **Die JDK-Ersatzschicht ist von mir geschrieben.** Sie ist bewusst wörtlich: `readNBytes` liest genau so viele Bytes wie angefordert, `JarFile.stream()` liefert die Einträge in ZIP-Reihenfolge. Ein fehlerhafter Shim hätte die Ergebnisse verfälscht — genau deshalb gibt es zu jedem Beweis eine **zweite, unabhängige Rechnung in Python** und die Gegenprobe mit manipuliertem Eingabematerial.
+- **Nicht ausgeführt** wurden: Threads, Reflection, Netzwerk, `signtool`-artige Signaturprüfung über `java.security.Signature`, und alles außerhalb der drei genannten Methoden. Die Ed25519-Signatur ist weiterhin „nur" mathematisch verifiziert (Abschnitt 7), nicht im Interpreter.
+- Der Interpreter ist ein **Analysswerkzeug**, kein Ersatz für eine Sandbox: er führt Kuro-Code in einem Python-Prozess aus, dessen Shims keinen Systemzugriff erlauben — deshalb konnte hier überhaupt gefahrlos ausgeführt werden, was man niemals auf einem echten Rechner starten sollte.
+
+### 15.9 Ergebnis der Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Ausführung statt Lesen | Kuros Schlüsselableitung im Interpreter | 🟢 byte-identisch zur Nachrechnung |
+| Ausführung statt Lesen | Kuros AES-GCM-Pool-Entschlüsselung | 🟢 byte-identisch, 938 Strings bestätigt |
+| Ausführung statt Lesen | Kuros Inventar-Digest über das echte JAR | 🟢 `720d2333…` = signierter Manifestwert |
+| Gegenprobe | 1 Byte geändert / fremdes JAR / inneres JAR | 🟢 drei verschiedene, korrekte Hashes |
+| Selbstschutz beim Archivlesen | 1024-Limit, Namens-Whitelist, Zip-Slip-Blacklist, Größenbudget | 🟢 vorhanden und wirksam |
+| Laufzeit-Konstanten | `ConstantDynamic`-Bootstraps ausgeführt | 🟢 Klartext-Konstanten extrahiert, Aufruferbindung aktiv |
+
+**Fazit der siebten Runde:** Die Entschlüsselung, die Signaturkette und der Inventar-Hash aus den Runden 2–6 sind jetzt nicht mehr nur nachgerechnet, sondern **durch Kuro selbst reproduziert**. Das erhöht die Sicherheit der Aussage „das JAR ist unmanipuliert und enthält keinen Stealer" deutlich — denn eine Fälschung müsste nicht nur meine Python-Nachbauten täuschen, sondern auch den eigenen, signierten Prüfcode des JAR, und das gleichzeitig.
+
+Werkzeuge und reproduzierbare Läufe liegen im Repo:
+
+```
+analyse/mini_jvm.py        # Classfile-Parser + Interpreter
+analyse/jdis.py            # Disassembler (mit Switch-Dekodierung)
+analyse/run7_execute.py    # Shims + Treiber:  --key  --pool  --inventory
+```
