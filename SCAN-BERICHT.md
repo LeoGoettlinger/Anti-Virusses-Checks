@@ -735,3 +735,58 @@ Einhängepunkten. Es tut es nicht.
   weitere dazukommen. Wer den Login-Test macht, sollte danach den Spielprozess auf
   zusätzlich geladene Klassen prüfen (`-verbose:class` bzw. ein Java-Agent, der
   Klassennamen mitschreibt).
+
+---
+
+## 17. Builds aus den Quellen (GitHub Actions) und die Lizenzfrage
+
+Auf Wunsch wurden die Quellcode-Archive zu fertigen Artefakten gebaut — auf
+GitHub-Runnern, weil die Analysumgebung selbst keine Toolchain hat (kein JDK,
+kein MSVC, kein Maven-Zugriff).
+
+### 17.1 Was gebaut wurde
+
+| Projekt | Runner / Toolchain | Ergebnis | Release |
+|---|---|---|---|
+| **Donut** | `ubuntu-latest`, Temurin JDK 21, Gradle-Wrapper 9.2.1 (im ZIP) | `donut-jars.zip` (2.573.160 B) | `v1.0.0-scan` (öffentlich) |
+| **Spectre** | `windows-latest`, Temurin JDK 25, `build.ps1` (lädt Gradle 9.5.1 mit SHA-256-Prüfung) | `spectre-jars.zip` (43.223.388 B) | `v1.0.0-scan` (öffentlich) |
+| **Grinch** | `windows-latest`, MSVC x64, CMake + Ninja, JDK 21 | `Grinch.exe` (6.393.344 B) | `v1.0.1-grinch` (**Draft**, nur Inhaber) |
+| **Kuro** | — | nicht baubar | — |
+
+Läufe: `53019034736` (Donut, Spectre, Release) und `53019507455` (Grinch, Draft) —
+beide **success**, inklusive `ctest` im Grinch-Projekt.
+
+### 17.2 Warum nur zwei davon veröffentlicht sind
+
+Die Lizenzprüfung hat den Ausschlag gegeben, nicht die Technik:
+
+| Projekt | Lizenz | Weitergabe |
+|---|---|---|
+| Donut | MIT | erlaubt (Copyright-Hinweis bleibt) |
+| Spectre | GPL-3.0 | erlaubt, **weil der Quellcode im Repo liegt** (GPL-Pflicht erfüllt) |
+| Grinch | **keine LICENSE-Datei** | „alle Rechte vorbehalten" → Build im **Draft-Release**, nicht öffentlich |
+| Kuro | GPL-2.0-only, **ohne Quellcode**, kommerzielles Produkt | nicht baubar und nicht weitergebbar |
+
+Grinch landet deshalb bewusst **nicht** als Workflow-Artefakt (das wäre in einem
+öffentlichen Repo für jeden abrufbar) und **nicht** in einem öffentlichen Release,
+sondern in einem Draft, den nur der Repo-Inhaber sieht. Kuro wird gar nicht
+veröffentlicht: GPL-2 verlangt die Quellen, die es hier nicht gibt.
+
+### 17.3 Nebenbefund zum Spectre-Build
+
+`build.ps1` von Spectre lädt Gradle 9.5.1 herunter und **prüft die SHA-256 gegen
+`<url>.sha256`**, bevor es entpackt. Das ist vorbildlich und der einzige
+Netzwerk-Download im Build. Grinch lädt dagegen **nichts** nach — ImGui 1.91.6 und
+MinHook 1.3.3 liegen als `vendor/` bei. Donut nutzt den mitgelieferten Wrapper.
+
+### 17.4 Reproduzieren
+
+```bash
+# erneut bauen (Workflow liegt auf dem Branch):
+git tag v1.0.2-scan && git push origin refs/tags/v1.0.2-scan     # Donut + Spectre + Release
+git tag v1.0.3-grinch && git push origin refs/tags/v1.0.3-grinch  # Grinch -> Draft
+```
+
+`workflow_dispatch` funktioniert erst, wenn die Datei auf dem Default-Branch liegt;
+bis dahin ist der Tag-Trigger der Weg. Für Grinch gibt es zusätzlich den Schalter
+`build_grinch=true`.
