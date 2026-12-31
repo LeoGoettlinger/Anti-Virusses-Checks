@@ -1,0 +1,174 @@
+name: Build clients from source
+
+# Baut die Quellcode-Archive aus diesem Repo zu fertigen JARs/EXEs.
+#
+# WICHTIG — Lizenzlage (geprüft am 2026-12-31, siehe SCAN-BERICHT.md):
+#   Donut    MIT          -> Build + Weitergabe erlaubt (Copyright-Hinweis beibehalten)
+#   Spectre  GPL-3.0      -> Build + Weitergabe erlaubt, WENN der Quellcode mitgeliefert
+#                            wird (liegt in diesem Repo -> Pflicht erfüllt)
+#   Grinch   keine Lizenz -> "alle Rechte vorbehalten": bauen für dich ok,
+#                            öffentliche Weitergabe NICHT ohne Erlaubnis des Autors
+#                            -> Job standardmäßig deaktiviert
+#   Kuro     GPL-2.0-only, aber ohne Quellcode und kommerzielles Produkt
+#            -> nicht baubar (kein Quellcode), nicht weitergebbar. Wird nicht gebaut
+#               und nicht veröffentlicht.
+#
+# Toolchain-Realität (aus den Projekten selbst):
+#   Donut   braucht JDK 21 + Gradle-Wrapper 9.2.1 (im ZIP enthalten)  -> Linux ok
+#   Spectre braucht JDK 25 und ein WINDOWS-PowerShell-Skript (build.ps1,
+#           prüft auf bin\javac.exe, lädt Gradle 9.5.1 mit SHA-256-Prüfung)
+#           -> läuft nur auf windows-latest
+#   Grinch  braucht MSVC + CMake >= 3.24 + Ninja + JDK 21 (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_grinch:
+        description: 'Grinch mitbauen (nur Eigengebrauch, keine Weitergabe)'
+        required: false
+        default: 'false'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  # ------------------------------------------------------------------ Donut (MIT)
+  donut:
+    name: Donut (JDK 21)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Quellen entpacken
+        run: |
+          unzip -q "donut-client-main(1).zip" -d src-donut
+          chmod +x src-donut/donut-client-main/gradlew
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Gradle-Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-donut-${{ hashFiles('donut-client-main(1).zip') }}
+
+      - name: Bauen
+        working-directory: src-donut/donut-client-main
+        run: ./gradlew --no-daemon build -x test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: donut-jars
+          path: src-donut/donut-client-main/build/libs/*.jar
+          if-no-files-found: error
+
+  # -------------------------------------------------------------- Spectre (GPL-3.0)
+  spectre:
+    name: Spectre (JDK 25, Windows-Skript)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Quellen entpacken
+        shell: pwsh
+        run: Expand-Archive -Path "Spectre-main(1).zip" -DestinationPath src-spectre -Force
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Bauen (build.ps1 lädt Gradle 9.5.1 und prüft dessen SHA-256)
+        shell: pwsh
+        working-directory: src-spectre/Spectre-main
+        run: ./build.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spectre-jars
+          path: src-spectre/Spectre-main/dist/spectre-*.jar
+          if-no-files-found: error
+
+  # ------------------------------------------------- Grinch (keine Lizenz — optional)
+  grinch:
+    name: Grinch (MSVC, nur Eigengebrauch)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_grinch == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Quellen entpacken
+        shell: pwsh
+        run: Expand-Archive -Path "Grinch-main.zip" -DestinationPath src-grinch -Force
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: MSVC-Umgebung
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: CMake + Ninja
+        uses: lukka/get-cmake@latest
+
+      - name: Bauen (CMake lädt nichts nach — ImGui/MinHook liegen in vendor/)
+        shell: pwsh
+        working-directory: src-grinch/Grinch-main
+        run: ./build.ps1
+
+      - name: Tests
+        shell: pwsh
+        working-directory: src-grinch/Grinch-main
+        continue-on-error: true
+        run: ctest --test-dir build-release --output-on-failure
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grinch-exe
+          path: src-grinch/Grinch-main/build-release/Grinch.exe
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------- Release
+  release:
+    name: Release anlegen
+    needs: [donut, spectre]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Nur weitergebbare Builds einpacken
+        run: |
+          cd artifacts
+          for d in donut-jars spectre-jars; do
+            if [ -d "$d" ]; then (cd "$d" && zip -qr "../${d}.zip" .); fi
+          done
+          ls -la
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
+          body: |
+            Automatisch gebaute Artefakte aus den Quellcode-Archiven dieses Repos.
+
+            * **Donut** — MIT, Quellen in `donut-client-main(1).zip`
+            * **Spectre** — GPL-3.0, Quellen in `Spectre-main(1).zip` (GPL-Pflicht erfüllt)
+
+            Nicht enthalten: **Grinch** (keine Lizenz im Projekt) und **Kuro**
+            (kommerzielles Produkt ohne Quellcode).
+
+            Prüfbericht: `SCAN-BERICHT.md` · Testhinweise: `TESTPLAN.md` ·
+            Mixin-Audit: Abschnitt 16.
