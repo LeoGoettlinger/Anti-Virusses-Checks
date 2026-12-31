@@ -657,3 +657,81 @@ Also: die Klasse liest **ihren eigenen** verschlüsselten Stringpool aus dem JAR
 Das ist die Gerätebindung aus Abschnitt 14.3, jetzt belegt statt vermutet: Kuro kann ein Geheimnis in **Keychain bzw. Secret Service** ablegen und wieder lesen. Kein Schadverhalten, aber eine Fähigkeit, die man kennen sollte — ein Cheat-Client, der den OS-Schlüsselspeicher benutzt, hinterlässt dort einen Eintrag, und dieser Eintrag ist lesbar für alles, was im selben Benutzerkonto läuft. `ka0cdcad4cbc1b477` (Browser-Öffner) initialisiert beim Laden nur einen `SecureRandom`.
 
 Einschränkung, die dazugehört: JNA, Gson und slf4j sind in diesem Lauf **Stubs** — sie tun nichts. Die *Namen* der geladenen Bibliotheken sind aber Argumente aus Kuros Bytecode (über `ConstantDynamic` entschlüsselt), keine Artefakte der Ersatzschicht. Auf einem Windows-System käme an dieser Stelle der CryptoAPI-Pfad (`advapi32`/`Crypt32`) zum Zug, der in der Free-Version nicht enthalten ist.
+
+---
+
+## 16. Mixin-Audit: wo Kuro sich in Minecraft einhängt
+
+Mixins sind der Punkt, an dem ein Fabric-Client tatsächlich in den Spielcode eingreift —
+und damit auch der Ort, an dem ein Token-Diebstahl oder eine Session-Manipulation
+stecken müsste. Beide Konfigurationen wurden deshalb vollständig geprüft.
+
+### 16.1 Die Konfigurationen verraten absichtlich nichts
+
+```json
+kuroplus-early.mixins.json: {"required":true,"minVersion":"0.8","package":"kuro.mixin",
+                             "plugin":"kb.a.k10dc4322512910c1","compatibilityLevel":"JAVA_25",
+                             "injectors":{"defaultRequire":1}}
+kuroplus-free.mixins.json:  {"required":true,"minVersion":"0.8","package":"kat.respect.b2.mixin",
+                             "plugin":"kb.a.k10dc4322512910c1","compatibilityLevel":"JAVA_25",
+                             "injectors":{"defaultRequire":1}}
+```
+
+Beide Dateien enthalten **keine `mixins`-Liste**. Normalerweise steht dort, welche Klassen
+eingehängt werden — hier entscheidet das eine **Plugin** (`kb.a.k10dc4322512910c1`,
+implementiert `IMixinConfigPlugin`) zur Laufzeit über `getMixins()` und `shouldApplyMixin()`.
+Der deklarierte Paketname `kuro.mixin` ist im gesamten JAR **leer**; die tatsächlichen
+Mixin-Klassen liegen im inneren Client unter `kat.respect.b2.mixin` (38 Klassen).
+
+Statisch ist damit nur belegbar, **was physisch vorhanden ist** — nicht, was das Plugin
+im Paid-Pfad nach dem Payload-Download zusätzlich aktiviert. Das ist eine bewusste
+Verschleierung und gehört zu den Grenzen dieser Prüfung.
+
+### 16.2 Die 38 Mixin-Klassen und ihre Ziele
+
+| Gruppe | Klassen (Ziel) |
+|---|---|
+| Rendering / Optik | `CameraMixin`, `GameRendererMixin`, `GameRendererBlurMixin`, `LevelRendererMixin`, `EntityRendererMixin`, `LivingEntityRendererMixin`, `PlayerEntityRendererMixin`, `ItemInHandRendererMixin`, `ModelBlockRendererMixin`, `RenderTypeInvoker`, `WindowBlitMixin`, `UiGameRendererMixin`, `CapeLayerMixin`, `FontMixin`, `KuroGraphicsPreferenceMixin` |
+| GUI / HUD | `GuiMixin`, `WindowMixin`, `HitboxMixin` |
+| Eingabe | `KeyboardMixin`, `MouseMixin`, `ClientInputMixin`, `KeyboardInputMixin`, `FreeLookMixin`, `KeyMappingAccessor` |
+| Spielmechanik | `LocalPlayerMixin`, `MultiPlayerGameModeMixin`, `ReachMixin`, `LivingEntityMixin`, `EntityMixin`, `MinecraftMixin` |
+| Netzwerk-Pakete | `ClientPacketListenerMixin`, `ConnectionMixin`, `MixinServerboundUseItemPacket` |
+| Zugriffs-Hilfen | `IMinecraftAccessor`, `IInventoryAccessor`, `IAbstractContainerScreenAccessor`, `IMultiPlayerGameModeAccessor` |
+
+Das ist exakt das erwartbare Profil eines Cheat-Clients: Rendering (ESP, Chams, Blur),
+Eingabe (ClickGUI, FreeLook), Mechanik (Reichweite, Hitboxen) und drei Mixins auf der
+Paketebene, die das senden, was der Client dem Server meldet.
+
+### 16.3 Sicherheitsrelevanter API-Scan über alle 38 Klassen
+
+Gesucht wurde nach den APIs, über die ein Stealer arbeiten müsste — in Konstantenpools
+und Methodenreferenzen aller 38 Mixin-Klassen:
+
+| Gesucht | Treffer |
+|---|---|
+| `Session`, `Token`, `Cookie`, `Credential` | **0** |
+| `java/net/*` (Socket, URL, HttpClient) | **0** |
+| `java/io/File`, `Files`, `Paths` | **0** |
+| `Runtime`, `ProcessBuilder` | **0** |
+| `ClassLoader`, `defineClass`, `Unsafe`, Reflection | **0** |
+| `Base64`, `Cipher`, `MessageDigest` | **0** |
+| `System.getenv`, `getProperty` | **0** |
+
+**Summe: 0 sicherheitsrelevante Referenzen in 38 Mixin-Klassen.** Alle Referenzen zeigen
+auf Render-, Eingabe- und Spielmechanik-Klassen (`net/minecraft/...`).
+
+Für die Malware-Frage ist das der entscheidende Punkt: Wenn Kuro Zugangs-Tokens oder
+Sessions auslesen wollte, müsste es das hier tun — im Spielprozess, an genau diesen
+Einhängepunkten. Es tut es nicht.
+
+### 16.4 Was das für dein Test-Setup bedeutet
+
+- **Kein Zugriff auf Session/Token** — der Minecraft-Account ist an dieser Stelle nicht gefährdet.
+- Die drei Paket-Mixins (`ClientPacketListenerMixin`, `ConnectionMixin`,
+  `MixinServerboundUseItemPacket`) verändern, was der Client an den Server meldet.
+  Das ist der Teil, den Anti-Cheat-Systeme erkennen — **Ban-Risiko liegt hier**, nicht bei der Malware-Frage.
+- Die dynamische `getMixins()`-Liste bleibt die einzige Unsicherheit: im Free-Modus sind
+  es die 38 vorhandenen Klassen, im Paid-Modus können nach dem verifizierten Download
+  weitere dazukommen. Wer den Login-Test macht, sollte danach den Spielprozess auf
+  zusätzlich geladene Klassen prüfen (`-verbose:class` bzw. ein Java-Agent, der
+  Klassennamen mitschreibt).
