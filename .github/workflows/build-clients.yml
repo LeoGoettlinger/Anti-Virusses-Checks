@@ -100,7 +100,9 @@ jobs:
   # ------------------------------------------------- Grinch (keine Lizenz — optional)
   grinch:
     name: Grinch (MSVC, nur Eigengebrauch)
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_grinch == 'true' }}
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.build_grinch == 'true')
+      || contains(github.ref, 'grinch')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -133,17 +135,34 @@ jobs:
         continue-on-error: true
         run: ctest --test-dir build-release --output-on-failure
 
-      - uses: actions/upload-artifact@v4
+      - name: Groesse pruefen
+        shell: pwsh
+        run: |
+          Get-ChildItem src-grinch/Grinch-main/build-release -Recurse -Include *.exe,*.dll |
+            Select-Object Name, Length | Format-Table -AutoSize
+
+      # Kein upload-artifact: ein oeffentliches Artefakt waere Weitergabe eines
+      # Projekts ohne LICENSE-Datei. Der Build geht direkt in ein Draft-Release,
+      # das nur der Repo-Inhaber sieht.
+      - name: Draft-Release (nur Inhaber sichtbar)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
-          name: grinch-exe
-          path: src-grinch/Grinch-main/build-release/Grinch.exe
-          if-no-files-found: error
+          draft: true
+          files: src-grinch/Grinch-main/build-release/Grinch.exe
+          body: |
+            **Nur für den Eigengebrauch — nicht veröffentlichen.**
+
+            `Grinch.exe` wurde aus `Grinch-main.zip` gebaut. Das Projekt enthält
+            **keine LICENSE-Datei**, es gilt "alle Rechte vorbehalten". Deshalb ist
+            dieses Release ein **Draft**: sichtbar nur für den Repo-Inhaber.
+            Vor einer Veröffentlichung die Erlaubnis des Autors einholen.
 
   # ---------------------------------------------------------------------- Release
   release:
     name: Release anlegen
     needs: [donut, spectre]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref, 'grinch')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
