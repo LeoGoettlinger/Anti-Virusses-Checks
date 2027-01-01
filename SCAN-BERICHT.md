@@ -1604,3 +1604,142 @@ er steckt im Bootstrap-Lambda. Das ist als offener Punkt notiert, nicht geraten.
 | Kuro Schlüsselpaar | Bootstrap-Lambda | ⚪ nicht bestimmbar (offen) |
 
 **Gesamturteil unverändert:** Donut 🟢 · Spectre 🟡 · Grinch 🟠 · Kuro 🟠.
+
+---
+
+## 25. Fünfzehnte Prüfrunde: Spectre lädt einen Browser nach
+
+Abschnitt 22 hatte Spectres Netzwerkziele aufgelistet — YouTube, SoundCloud, lrclib.
+Beim Nachlesen der Media-Klassen kam heraus, dass die Liste unvollständig war:
+Zwei dieser Ziele sind keine HTTP-Aufrufe, sondern ein **eingebetteter Chromium**.
+
+### 25.1 JCEF: ein kompletter Browser im Spielprozess
+
+```java
+var builder = new CefAppBuilder();
+builder.getCefSettings().windowless_rendering_enabled = true;
+builder.getCefSettings().root_cache_path =
+    directory.resolve("profile").toString();
+```
+
+`me.friwi:jcefmaven` startet CEF (Chromium Embedded Framework). Die Bibliothek lädt
+beim **ersten** Öffnen des Media-Players die Chromium-Binaries nach — sie stecken nicht
+im JAR (Abschnitt 19 hatte für Spectre 0 native Dateien gezählt). Ablage:
+
+```
+.minecraft/config/spectre/media/          ← Binaries
+.minecraft/config/spectre/media/profile/  ← Cookies, Cache, Verlauf
+```
+
+Damit gehört Spectre in dieselbe Kategorie wie Kuro und Grinch: **Code, der zur
+Laufzeit nachgeladen wird.** Das ist kein Fehler — ein Browser im Spiel lässt sich
+kaum anders bauen —, aber es ist eine Aussage, die in der Netzwerkinventur fehlte.
+
+Erfreulich: Die Versionen sind **fest gepinnt**, nicht „latest":
+
+```gradle
+implementation include('net.dimaskama:mcef-modern:0.3.3+mc26.2.jcef146.0.10')
+implementation 'me.friwi:jcef-api:jcef-d3de827+cef-146.0.10+g8219561+chromium-146.0.7680.179'
+implementation 'me.friwi:jcefmaven:146.0.10'
+```
+
+Chromium **146.0.7680.179**, Maven-Artefakt-Version im Namen — nachprüfbar, kein
+schwimmender Zeiger. Die JiJ-Abhängigkeit `net.dimaskama:mcef-modern` ist ein
+Drittanbieter-Projekt (MCEF für Minecraft 26.2), ebenfalls versioniert.
+
+### 25.2 Die URL-Validierung ist besser als bei den meisten Browsern
+
+Bevor eine URL an Chromium geht, läuft sie durch `normalize()`:
+
+```java
+if (!"https".equalsIgnoreCase(uri.getScheme()) || host == null
+    || uri.getRawUserInfo() != null || uri.getPort() != -1)
+  throw new IllegalArgumentException("Use a YouTube or SoundCloud HTTPS link.");
+if (!(host.equals("youtu.be") || host.equals("youtube.com")
+      || host.endsWith(".youtube.com") || host.equals("soundcloud.com")
+      || host.endsWith(".soundcloud.com")))
+  throw new IllegalArgumentException("Use a YouTube or SoundCloud link.");
+```
+
+Das prüft **genau** die drei Umgehungen, die in der Praxis funktionieren:
+
+| Geprüft | Wogegen |
+|---|---|
+| `scheme == https` | Klartext-Transport, `file://`, `javascript:` |
+| `getRawUserInfo() == null` | `https://youtube.com@evil.test/` — der Host ist `evil.test` |
+| `getPort() == -1` | `https://youtube.com:8443@…`, Umleitung auf lokale Dienste |
+| Host-Allowlist mit `.endsWith("." + domain)` | `youtube.com.example.org` |
+
+Die beiden Test-URLs, die in Abschnitt 22 wie ein Warnsignal aussahen
+(`https://youtube.com@evil.test/`, `https://youtube.com.example.org/`), sind also
+**Testfälle für diesen Filter**. Er ist korrekt implementiert.
+
+### 25.3 Der Lyrics-Dienst als Gegenbeispiel zu Verschwendung
+
+`LyricsService` fragt `lrclib.net` nach Songtexten — mit einem Aufwand, der eher zu
+einem Server als zu einem Mod passt:
+
+| Eigenschaft | Wert |
+|---|---|
+| Connect-Timeout / Request-Timeout | 8 s / 12 s |
+| Max. Antwortgröße | 4 MB |
+| Mindestabstand zwischen Anfragen | 300 ms |
+| Wiederholungen | 3, mit `Retry-After` (max. 1 h) |
+| Cache im Speicher | 64 Einträge (LRU) |
+| Cache auf Platte | 400 Dateien / 6 MB, Pruning alle 25 Schreibvorgänge |
+| TTL | 30 Tage (gefunden) / 12 h (nicht gefunden) |
+
+Übertragen werden dabei nur Interpret und Titel des laufenden Songs. Kein Token,
+keine Kennung, keine Cookies — der Dienst braucht sie nicht, und der Code schickt sie
+auch nicht.
+
+### 25.4 Grinch: 1.180 Reflection-Namen für genau eine Minecraft-Version
+
+`Names.java` (1.592 Zeilen) ist **generiert** — laut Kopfzeile aus
+`core/interop/mc_names.h`:
+
+```java
+static final class Mc {
+  static final String kClass     = "net.minecraft.class_310";
+  static final String f_instance = "field_1700";
+  static final String m_setCameraEntity = "method_1504";
+  static final String md_setCameraEntity = "(Lnet/minecraft/class_1297;)V";
+```
+
+1.180 solcher Konstanten in 20 Gruppen (MinecraftClient, LocalPlayer, Entity, Living,
+Player, Inventory, …) — die Intermediary-Namen von Minecraft **1.21.11**.
+
+Der Grund ist derselbe wie bei `remap = false` in den Mixins: Der Agent soll sich per
+Attach in ein **laufendes** Spiel einklinken, ohne zur Compile-Zeit gegen Minecraft zu
+linken. Reflection über Intermediary-Namen ist der einzige Weg, der ohne Fabric-Loader
+im Zielprozess funktioniert.
+
+Die Kehrseite ist positiv: Das Mapping ist auf 1.21.11 festgenagelt. Auf einer anderen
+Version findet der Agent nichts und meldet das — er läuft nicht „irgendwie weiter".
+
+### 25.5 Die Nachlade-Wege, jetzt vollständig
+
+| Projekt | Lädt zur Laufzeit | Quelle | Gepinnt? |
+|---|---|---|---|
+| **Donut** | nichts | — | — |
+| **Spectre** | Chromium 146 (~100 MB) + Profil | jcefmaven (Maven/GitHub) | ✅ feste Version |
+| **Kuro** | signiertes Paket (AES/GCM) | eigener Endpunkt | ✅ Ed25519-Proof |
+| **Grinch** | DLL aus dem JAR, Agent per Attach | eigenes JAR | ✅ SHA-256-geprüft |
+
+Vier Programme, vier Antworten auf dieselbe Frage — und nur eines (Donut) lädt
+überhaupt nichts nach.
+
+### 25.6 Ergebnis der fünfzehnten Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Spectre Media | JCEF-Initialisierung, Cache-Pfad | 🟡 Chromium-Nachladen + persistentes Profil |
+| Spectre Abhängigkeiten | Versionen in `build.gradle` | 🟢 fest gepinnt, inkl. Chromium-Build |
+| Spectre URL-Filter | Scheme/UserInfo/Port/Allowlist | 🟢 korrekt, Testfälle vorhanden |
+| Spectre Lyrics | Limits, Cache, gesendete Daten | 🟢 vorbildlich sparsam |
+| Grinch Reflection | Umfang und Zweck von `Names.java` | 🟢 1.180 Namen, versionsfest |
+
+**Gesamturteil unverändert:** Donut 🟢 · Spectre 🟡 · Grinch 🟠 · Kuro 🟠 — aber
+Spectres 🟡 hat jetzt eine zweite Begründung: neben den Klartext-Tokens lädt der
+Client Binärcode nach und führt einen Browser im Spielprozess aus. Beides ist bei
+einem Media-Feature erwartbar; wer Spectre nutzt, sollte es wissen.
