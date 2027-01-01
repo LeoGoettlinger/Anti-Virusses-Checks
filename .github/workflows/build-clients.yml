@@ -141,6 +141,36 @@ jobs:
           Get-ChildItem src-grinch/Grinch-main/build-release -Recurse -Include *.exe,*.dll |
             Select-Object Name, Length | Format-Table -AutoSize
 
+      - name: PE-Analyse und Prüfsumme
+        shell: pwsh
+        working-directory: src-grinch/Grinch-main
+        run: |
+          $exe = "build-release/Grinch.exe"
+          if (-not (Test-Path $exe)) { throw "Grinch.exe fehlt" }
+          $sha  = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          $hdr  = dumpbin /HEADERS $exe
+          $dep  = dumpbin /DEPENDENTS $exe
+          $machine = (($hdr | Select-String 'machine \(').Line -join ' ').Trim()
+          $subsys  = (($hdr | Select-String 'subsystem').Line -join ' ').Trim()
+          $dlls    = (($dep | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }) -join ', ')
+          $md = @"
+          ## Grinch.exe — automatische Prüfung im Build
+
+          | Prüfwert | Ergebnis |
+          |---|---|
+          | Größe | $size Bytes |
+          | SHA-256 | ``$sha`` |
+          | Machine | $machine |
+          | Subsystem | $subsys |
+          | Importierte DLLs | $dlls |
+
+          Gebaut aus ``Grinch-main.zip`` auf einem GitHub-Windows-Runner (MSVC x64).
+          **Keine Lizenz im Projekt** — nur für den Eigengebrauch, nicht veröffentlichen.
+          "@
+          $md | Out-File -Encoding utf8 GRINCH-PRUEFUNG.md
+          Get-Content GRINCH-PRUEFUNG.md
+
       # Kein upload-artifact: ein oeffentliches Artefakt waere Weitergabe eines
       # Projekts ohne LICENSE-Datei. Der Build geht direkt in ein Draft-Release,
       # das nur der Repo-Inhaber sieht.
@@ -149,19 +179,37 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          files: src-grinch/Grinch-main/build-release/Grinch.exe
-          body: |
-            **Nur für den Eigengebrauch — nicht veröffentlichen.**
+          body_path: src-grinch/Grinch-main/GRINCH-PRUEFUNG.md
+          files: |
+            src-grinch/Grinch-main/build-release/Grinch.exe
+            src-grinch/Grinch-main/GRINCH-PRUEFUNG.md
 
-            `Grinch.exe` wurde aus `Grinch-main.zip` gebaut. Das Projekt enthält
-            **keine LICENSE-Datei**, es gilt "alle Rechte vorbehalten". Deshalb ist
-            dieses Release ein **Draft**: sichtbar nur für den Repo-Inhaber.
-            Vor einer Veröffentlichung die Erlaubnis des Autors einholen.
+  # --------------------------------------------------- Artefakte verifizieren
+  verify:
+    name: Artefakte prüfen
+    needs: [donut, spectre]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: JARs inspizieren (Klassen, Natives, Signaturen, Quoten, SHA-256)
+        run: |
+          python3 analyse/verify_jars.py artifacts > PRUEFSUMMEN.md
+          cat PRUEFSUMMEN.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pruefsummen
+          path: PRUEFSUMMEN.md
 
   # ---------------------------------------------------------------------- Release
   release:
     name: Release anlegen
-    needs: [donut, spectre]
+    needs: [donut, spectre, verify]
     if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref, 'grinch')
     runs-on: ubuntu-latest
     steps:
@@ -177,17 +225,12 @@ jobs:
           done
           ls -la
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: pruefsummen
+          path: report
+
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*.zip
-          body: |
-            Automatisch gebaute Artefakte aus den Quellcode-Archiven dieses Repos.
-
-            * **Donut** — MIT, Quellen in `donut-client-main(1).zip`
-            * **Spectre** — GPL-3.0, Quellen in `Spectre-main(1).zip` (GPL-Pflicht erfüllt)
-
-            Nicht enthalten: **Grinch** (keine Lizenz im Projekt) und **Kuro**
-            (kommerzielles Produkt ohne Quellcode).
-
-            Prüfbericht: `SCAN-BERICHT.md` · Testhinweise: `TESTPLAN.md` ·
-            Mixin-Audit: Abschnitt 16.
+          body_path: report/PRUEFSUMMEN.md
