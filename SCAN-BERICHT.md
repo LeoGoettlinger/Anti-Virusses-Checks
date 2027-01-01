@@ -892,3 +892,83 @@ den Kanal übernehmen), kein Risiko von außen.
 | Grinch | Anti-Debug / Anti-VM | 🟢 0 Treffer (das eine `IsDebuggerPresent` ist Logging) |
 | Grinch | Netzwerk | 🟢 nur Loopback 127.0.0.1:7866–7875 |
 | Grinch | Agent-Kanal | 🟠 **unauthentifiziert** |
+
+---
+
+## 19. Neunte Prüfrunde: die gebauten Artefakte selbst verifiziert
+
+Bisher waren nur die **Quellen** geprüft. Jetzt prüft der Build sich selbst: eine
+`verify`-Stufe inspiziert jedes erzeugte JAR (`analyse/verify_jars.py`), und für die
+Windows-EXE werden die **PE-Header und der Import-Table mit `dumpbin`** ausgelesen.
+Das Ergebnis landet im Release-Body, ist also ohne Download nachlesbar.
+
+### 19.1 Die vier JARs aus dem Build
+
+| Datei | Größe | SHA-256 (Anfang) | Einträge | Klassen | Natives | signiert | max. Quote |
+|---|---|---|---|---|---|---|---|
+| `donut-client-4.0.jar` | 1.590.810 B | `75d71c7e…` | 364 | 300 | 0 | nein | 5,2:1 |
+| `donut-client-4.0-sources.jar` | 1.059.896 B | `71587caf…` | 217 | 0 | 0 | nein | 5,7:1 |
+| `spectre-0.9.1+mc26.2.jar` | 26.530.416 B | `6609a4fe…` | 1187 | 1063 | 0 | nein | 12,5:1 |
+| `spectre-0.9.1+mc26.2-sources.jar` | 16.969.091 B | `1f3c8811…` | 743 | 0 | 0 | nein | 12,5:1 |
+
+Vollständige Hashes stehen im Release-Body von `v1.1.0-scan`.
+
+Was daraus folgt:
+
+- **Keine Pfad-Traversal-Einträge, keine Duplikate, keine Zippbombe.** Die höchste
+  Entpackquote ist 12,5:1 (Spectre) — völlig normal für komprimierte Klassen.
+- **Keine nativen Bibliotheken in den Mods.** Anders als Kuro (das LWJGL-Natives
+  mitbringt) sind Donut und Spectre reiner Java-Bytecode.
+- **Nicht signiert** (kein `META-INF/*.SF`) — bei Fabric-Mods üblich, heißt aber:
+  Integrität lässt sich nur über die SHA-256 oben prüfen, nicht über eine Signatur.
+- **Sources-JARs sind mit im Release** — damit ist die GPL-Pflicht für Spectre nicht nur
+  behauptet, sondern erfüllt.
+
+### 19.2 Lizenz-Nuance bei Donut
+
+`fabric.mod.json` von Donut deklariert **eine Liste**: `["GPL-3.0-only", "MIT",
+"OFL-1.1", "CC0-1.0"]`. Die `LICENSE`-Datei im Repo ist MIT. Beides zusammen ist
+stimmig (MIT für den Code, OFL für Schriften, CC0 für Assets, GPL für Bestandteile),
+aber wer weiterverbreitet, muss alle vier beachten — nicht nur „MIT" lesen.
+
+Zusätzlich: das **Sources**-JAR enthält `version ${version}` — das ist das
+unprozessierte Template, wie es bei Gradle üblich ist. Kein Fehler, nur ein Hinweis,
+falls jemand die Quelle dort ablegt statt das gebaute JAR.
+
+### 19.3 Grinch.exe: was der Import-Table verrät
+
+```
+SHA-256   : 953862ccf954cb43b0651eb072c4d165a6a7588f95b3a2e366a6caa4d719a37d
+Größe     : 6.393.344 B
+Machine   : x64
+Subsystem : Windows GUI
+Importe   : d3d11.dll, KERNEL32.dll, USER32.dll, SHELL32.dll, IMM32.dll, D3DCOMPILER_47.dll
+```
+
+Das ist der wichtigste Einzelbefund dieser Runde — denn es fehlen genau die
+Bibliotheken, die ein Schadprogramm bräuchte:
+
+| Fehlt | Bedeutung |
+|---|---|
+| `WS2_32.dll`, `WININET.dll`, `WINHTTP.dll` | **kein Netzwerk im Launcher** |
+| `ADVAPI32.dll` | **keine Registry-Zugriffe** → keine Persistenz, keine Run-Keys |
+| `PSAPI.dll`, `VERSION.dll` | keine Prozess-Aufzählung über diese Wege |
+| `CRYPT32.dll`, `BCRYPT.dll` | keine eigene Krypto/Verschlüsselung |
+
+Übrig bleibt: Direct3D 11 + Shader-Compiler (die ImGui-Oberfläche), Kernel32/User32/
+Shell32 (Fenster, Datei-Dropping) und IMM32 (Eingabe). Das deckt sich exakt mit der
+Quellcode-Analyse aus Abschnitt 18: Der Netzwerk-Code steckt in der **eingebetteten DLL**,
+nicht im Launcher, und die DLL wird erst im Spielprozess aktiv.
+
+Damit ist die Kette geschlossen: Quelle sagt „kein Netzwerk im Loader" → der gebaute
+Binärcode importiert auch keine Netzwerk-DLL. Zwei unabhängige Belege für dieselbe Aussage.
+
+### 19.4 Ergebnis der neunten Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Artefakt-Integrität | SHA-256 aller vier JARs + Grinch.exe, im Release dokumentiert | 🟢 prüfbar |
+| Artefakt-Inhalt | Traversal, Duplikate, Zippbombe, Natives | 🟢 unauffällig |
+| Artefakt-Lizenz | Sources-JARs im Release (GPL-Pflicht) | 🟢 erfüllt |
+| Grinch.exe | PE-Header, Subsystem, Importe | 🟢 nur GUI/System-DLLs, keine Netzwerk-/Registry-Importe |
+| Donut-Metadaten | Lizenzliste vs. LICENSE-Datei | 🟡 vier Lizenzen, nicht nur MIT |
