@@ -1496,3 +1496,111 @@ der Port noch offen ist (`netstat -ano | findstr :7866`).
 steuert das Spiel, externer Client bedient die Oberfläche, und der Kanal dazwischen ist
 offen. Wer Grinch nutzt, sollte das wissen; wer es auf einem gemeinsam genutzten
 Rechner nutzt, sollte es lassen.
+
+---
+
+## 24. Vierzehnte Prüfrunde: Grinchs Fabric-Weg und Kuros Signatur
+
+Zwei Lücken blieben: Der Fabric-Distributionsweg von Grinch war nie angesehen
+(`fabric/`, 6 Dateien), und bei Kuro war offen, **womit** das Gerät sich ausweist.
+
+### 24.1 Grinch hat einen zweiten, empfohlenen Weg
+
+`README-FABRIC.md` beschreibt ihn: `grinch-fabric-1.21.11.jar` in den `mods`-Ordner
+legen, fertig. Kein Launcher, kein Attach, kein separater Prozess. Der Einstiegspunkt:
+
+```java
+public void onInitializeClient() {
+  if (!os.startsWith("windows") || !arch.equals("amd64")) return;   // nur Win x64
+  Path nativeLibrary = materializeLibrary(
+      loader.getConfigDir().resolve("grinch").resolve("native"));
+  System.load(nativeLibrary.toString());     // DLL aus dem JAR laden
+  nativeStart(GrinchClient.class.getClassLoader());
+}
+```
+
+Die DLL steckt als Ressource im JAR (`/native/windows-x86_64/grinch-fabric-native.dll`)
+und wird beim Start **auf die Platte geschrieben**:
+
+```
+.minecraft/config/grinch/native/<sha256-der-dll>/grinch-fabric-native.dll
+```
+
+Das ist genau das Muster, auf das Virenscanner empfindlich reagieren („Mod schreibt
+eine DLL in den Config-Ordner und lädt sie"). Der Code macht es aber **besser als die
+meisten**: Der Ordner ist nach dem Hash der DLL benannt, und vor dem `System.load`
+wird die Datei erneut gelesen und ihr Hash verglichen —
+
+```java
+if (!MessageDigest.isEqual(hash, sha256(Files.readAllBytes(dll))))
+  throw new IOException("Grinch's cached library is damaged. …");
+```
+
+Damit fällt eine nachträglich manipulierte DLL auf. Geschrieben wird über
+temp-Datei + `Files.move` (kein halber Zustand bei Absturz).
+
+**Der Unterschied zum Launcher-Weg (Abschnitt 18):** Der Launcher räumt sich selbst weg
+(`%TEMP%`-Dropping + PowerShell-Selbstlöschung), der Fabric-Weg lässt die DLL
+**dauerhaft** in `config/grinch/native/` liegen. Nach dem Deinstallieren bleibt sie da.
+
+Die vier Mixins sind minimal und klar benannt:
+
+| Mixin | Ziel | Zweck |
+|---|---|---|
+| `RenderSystemMixin` | `RenderSystem.flipFrame` vor `glfwSwapBuffers` | Overlay zeichnen |
+| `CameraMixin` | `Camera.update` (TAIL) | Freecam-Position |
+| `EntityMixin` | `Entity.turn` (HEAD, cancellable) | Kameradrehung abfangen |
+| `MinecraftClientMixin` | `MinecraftClient.close` | sauber herunterfahren |
+
+Vier Injection-Punkte in einem Client dieser Größe ist wenig — kein Wildwuchs, und
+jeder Punkt hat einen erkennbaren Zweck.
+
+### 24.2 Kuro signiert mit Ed25519
+
+Die Signatur-Klasse `kb/a/k3f77ca7cbbbd76af` ließ sich nicht vollständig ausführen
+(die Schlüsselerzeugung läuft über einen `invokedynamic`-Bootstrap, dem der Interpreter
+kein Empfängerobjekt zuordnen kann — siehe `analyse/run13_signature.py`). **Was
+durchkam, ist der entscheidende Teil:**
+
+```
+Signature.getInstance("Ed25519")      ← beobachtet im ausgeführten Bytecode
+```
+
+Dazu das signierte Präfix aus dem Konstantenpool:
+
+```
+kuroplus-gameplay-proof-v1
+<Feld 1>
+<Feld 2>
+<Feld 3>
+```
+
+Kuro weist sich also mit einer **Ed25519-Signatur** über ein versioniertes,
+zeilengetrenntes Dokument aus — moderner und einfacher zu prüfen als RSA, und mit
+einem expliziten Versionspräfix, damit alte Proofs nicht wiederverwendbar sind.
+Das passt zu den Befunden aus Abschnitt 21: `/api/device/challenge` liefert die
+Challenge, `/api/gameplay-server/decision` nimmt den Proof entgegen.
+
+Nicht bestimmt werden konnte der Algorithmus des Schlüsselpaars (EC oder Ed25519) —
+er steckt im Bootstrap-Lambda. Das ist als offener Punkt notiert, nicht geraten.
+
+### 24.3 Die drei Wege, Code in ein laufendes Spiel zu bringen
+
+| Projekt | Mechanik | Spuren auf der Platte | Prüfbar? |
+|---|---|---|---|
+| **Donut** | Fabric-Mod, reiner Java-Bytecode | JAR in `mods/` | 🟢 ja, alles lesbar |
+| **Spectre** | Fabric-Mod, reiner Java-Bytecode | JAR in `mods/`, Tokens in `config/spectre/accounts.json` | 🟢 ja |
+| **Kuro** | Fabric-Mod + verschlüsseltes Paket zur Laufzeit | JAR in `mods/`, Aktivierung in `config/` | 🟠 Paket nicht einsehbar |
+| **Grinch** | Fabric-Mod **und** nativer Launcher, DLL-Dropping, JVM-Attach | JAR oder EXE, DLL in `config/grinch/native/`, `%TEMP%` beim Launcher | 🟠 DLL nativ, Agent fernsteuerbar |
+
+### 24.4 Ergebnis der vierzehnten Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Grinch Fabric-Weg | Einstiegspunkt, DLL-Extraktion, Hash-Prüfung | 🟠 DLL-Dropping, aber vorbildlich verifiziert |
+| Grinch Mixins | 4 Injection-Punkte | 🟢 minimal und zweckgebunden |
+| Grinch Rückstände | `config/grinch/native/` bleibt | 🟡 Deinstallation unvollständig |
+| Kuro Signatur | Algorithmus + Präfix ausgeführt | 🟢 Ed25519, versionierter Proof |
+| Kuro Schlüsselpaar | Bootstrap-Lambda | ⚪ nicht bestimmbar (offen) |
+
+**Gesamturteil unverändert:** Donut 🟢 · Spectre 🟡 · Grinch 🟠 · Kuro 🟠.
