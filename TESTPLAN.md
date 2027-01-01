@@ -217,3 +217,14 @@ die Datei nicht hochladen): zum Prüfzeitpunkt lag dort kein Ergebnis vor.
 MC-26.3-Instanz, kein Konto. Wenn der sauber läuft und nur `kuro.plus` kontaktiert wird,
 ist der Login-Test die nächste Stufe. Grinch danach, im eigenen Snapshot, mit
 Defender-Ausnahme ausschließlich innerhalb der VM.
+
+### Grinch-Agent (Abschnitt 23)
+
+| Test | Erwartung |
+|---|---|
+| `netstat -ano | findstr :7866` während das Spiel läuft | Port offen, gebunden an `127.0.0.1` |
+| Von einem zweiten Prozess `127.0.0.1:7866` verbinden, `ping` senden | Antwort `pong` — **ohne jede Anmeldung** |
+| `silent_begin` / `silent_end` senden | Kamera springt nicht, Server-Rotation ändert sich |
+| `chat` senden | Nachricht erscheint im Spiel-Chat |
+| Nach Spielende erneut `netstat` | Port geschlossen |
+| `jcmd <pid> VM.system_properties | findstr grinch.hook` | drei Consumer-Properties vorhanden |

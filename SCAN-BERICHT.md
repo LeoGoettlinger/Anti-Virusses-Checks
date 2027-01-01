@@ -1364,3 +1364,135 @@ Speicherort für Geheimnisse ist es nicht.
 
 **Gesamturteil unverändert:** Donut 🟢 · Spectre 🟡 · Grinch 🟠 · Kuro 🟠 — aber die
 Begründungen sind jetzt belegt statt eingeschätzt.
+
+---
+
+## 23. Dreizehnte Prüfrunde: der Grinch-Agent — Fernsteuerung ohne Passwort
+
+Abschnitt 18 hatte den Launcher analysiert, Abschnitt 21 die Binärdateien. Ein Baustein
+war dabei nie angesehen worden: die **dritte RCDATA-Ressource**, ein Java-Agent
+(`agent/src/grinch/agent/`, 5 Dateien, ~3.900 Zeilen). Das ist der Teil, der
+tatsächlich im laufenden Spiel sitzt.
+
+### 23.1 Es gibt zwei Wege ins Spiel
+
+| Weg | Datei | Mechanik |
+|---|---|---|
+| nativ | `grinch-internal.dll` | `CreateRemoteThread` + `LoadLibrary` (Imports in `Grinch.exe`, Abschnitt 21.1) |
+| Java | `grinch-agent.jar` | JVM-Attach-API: kurzlebiger `javaw` ruft `VirtualMachine.attach(pid)` + `loadAgent(jar, "port=7866")` |
+
+```java
+// Attach.java
+VirtualMachine vm = VirtualMachine.attach(args[0].trim());
+vm.loadAgent(args[1], "port=7866");
+vm.detach();
+```
+
+Der Agent bekommt `Instrumentation` und kann damit Klassen im laufenden Spiel
+**retransformen** (`TickHook.java`): `LocalPlayer` und `MinecraftClient` werden
+umgeschrieben, um `Hooks.preSend`/`postSend`/`frame` einzuklinken.
+
+Bemerkenswert ist, wie das gelöst ist: Der injizierte Bytecode kann keine Klassen aus
+dem Agent-JAR referenzieren (Fabric's Knot-ClassLoader sieht sie nicht — laut
+Kommentar gab es genau dazu einen `NoClassDefFoundError`-Crash). Also werden
+`java.util.function.Consumer`-Lambdas **unter Property-Keys** veröffentlicht:
+
+```java
+System.getProperties().put("grinch.hook.pre", pre);
+System.getProperties().put("grinch.hook.post", post);
+System.getProperties().put("grinch.hook.frame", frame);
+// injizierter Code: ((Consumer) System.getProperties().get(key)).accept(player)
+```
+
+Funktioniert — und ist prozessweit lesbar. Jede andere Mod im selben Spiel kann diese
+drei Properties abholen und die Hooks selbst aufrufen. Sie werden „never removed".
+
+### 23.2 Was der Agent überträgt
+
+Der Agent **verbindet sich ausgehend** (deshalb hat die DLL kein Winsock, Abschnitt 21.1):
+
+```java
+Socket s = new Socket();
+s.connect(new InetSocketAddress("127.0.0.1", want), 3000);
+```
+
+Frame-Format: `int MAGIC = 0x47524E31` („GRN1"), `int Länge`, Nutzlast. Drei Typen:
+
+| Frame | Inhalt |
+|---|---|
+| `'S'` ~20 Hz | Kamera, eigener Spieler, **37 Inventar-Slots**, Entities, Spielerliste, **Chat**, offener Container |
+| `'B'` | 48×64×48 Blockvolumen um den Spieler (palette-komprimiert), bei Chunk-Wechsel oder alle 5 s |
+| `'R'` | Antworten (`block <name>`, `pong`, `hook <status>`) |
+
+Der Inventar-Snapshot mit 37 Slots ist der volle Inhalt des Spieler-Inventars. Der
+Chat-Snapshot ist der sichtbare Chatverlauf.
+
+### 23.3 Was der Agent steuert — 38 Kommandos
+
+Der Leser ist ein `BufferedReader` auf dem Socket; jede Zeile wird ausgeführt:
+
+| Gruppe | Kommandos |
+|---|---|
+| Kampf | `attack`, `stab`, `atkspeed`, `leftclick`, `use`, `useon`, `destroy` |
+| Zielen | `rot`, `aimat`, `aimto`, `silent_begin`, `silent_hold`, `silent_commit`, `silent_end` |
+| Bewegung | `jump`, `nojumpdelay`, `sprint`, `freecam`, `releasekeys` |
+| Werte | `reach`, `velocity`, `timer`, `rcdelay`, `fakelag` |
+| Welt/Render | `block`, `weather`, `gamma`, `graphics`, `hidegui`, `nametag` |
+| Inventar | `slot`, `drop`, `swapatk` |
+| Sonstiges | `chat`, `chatvis`, `click`, `key`, `close`, `ping` |
+
+Die `silent_*`-Kommandos sind der Kern: `silent_begin` merkt sich die echte Kamera,
+die Aktion läuft mit einer **anderen** Rotation, `silent_end` stellt die Kamera zurück.
+Der Spieler sieht keine Bewegung — der Server bekommt eine. `aimat` nimmt zusätzlich
+`yawJitter` entgegen, also künstliches Zittern, damit die Server-Rotation menschlich
+aussieht. Das ist der Zweck der Übung: **Anti-Cheat-Umgehung**.
+
+### 23.4 Und keine Authentifizierung
+
+```java
+while ((line = in.readLine()) != null) {
+  final String cmd = line.trim();
+  if (cmd.isEmpty()) continue;
+  if (cmd.equals("ping")) { enqueue(reply("pong")); continue; }
+  mcExecute(() -> { handle(cmd); });   // keine Prüfung, wer da schreibt
+}
+```
+
+Kein Token, kein Handshake, keine PID-Prüfung, keine Allowlist. Zusammen mit
+Abschnitt 18 (`accept()` ohne Prüfung auf der Gegenseite) heißt das:
+
+> **Jeder lokale Prozess, der 127.0.0.1:7866 erreicht, kann das laufende Spiel
+> fernsteuern (angreifen, zielen, Inventar droppen, Chat lesen, Position auslesen).**
+
+Das ist kein abstraktes Risiko: Portscans über `127.0.0.1`, andere Spiele-Tools,
+Browser-Extensions mit lokalem Netzwerkzugriff oder Malware finden den Port in
+Sekunden. Bei Grinch genügt ein `netstat`-Blick, um ihn zu sehen.
+
+### 23.5 Einordnung
+
+Der Befund ändert das Urteil **nicht** von 🟠 auf 🔴, weil:
+
+- der Kanal ausschließlich an `127.0.0.1` gebunden ist (kein Zugriff aus dem Netz),
+- das Programm keine Persistenz, keinen Autostart und keine Tarnung hat (Abschnitt 18),
+- es sich um ein Cheat-Programm handelt, dessen Zweck die Spielmanipulation ist — die
+  Fernsteuerung ist die Funktion, nicht der Hintergedanke.
+
+Er verschärft aber die **praktische** Empfehlung: Grinch nur auf einem Rechner laufen
+lassen, auf dem man jedem lokalen Prozess vertraut. Und nach dem Spielen prüfen, ob
+der Port noch offen ist (`netstat -ano | findstr :7866`).
+
+### 23.6 Ergebnis der dreizehnten Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Agent-Injektion | Attach-API, `Instrumentation`, `retransformClasses` | 🟠 zweiter Injektionsweg belegt |
+| Übertragene Daten | 3 Frame-Typen, Inventar/Chat/Position | 🟠 vollständiger Spielzustand |
+| Steuerung | 38 Kommandos inkl. `silent_*`-Aim | 🟠 Fernsteuerung + Anti-Cheat-Umgehung |
+| Authentifizierung | Leser, Handshake, Prüfungen | 🟠 **keine** |
+| Property-Brücke | `grinch.hook.*` in `System.getProperties()` | 🟡 prozessweit lesbar, nie entfernt |
+| Persistenz/Tarnung | (Abschnitt 18) | 🟢 keine |
+
+**Grinch bleibt 🟠** — jetzt mit der vollständigen Kette: Launcher injiziert, Agent
+steuert das Spiel, externer Client bedient die Oberfläche, und der Kanal dazwischen ist
+offen. Wer Grinch nutzt, sollte das wissen; wer es auf einem gemeinsam genutzten
+Rechner nutzt, sollte es lassen.
