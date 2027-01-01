@@ -138,7 +138,9 @@ Der Build braucht nur MSVC, CMake, Ninja und ein JDK 21.
 | `127.0.0.1:7866` | TCP zwischen GUI und injiziertem Agent — **nur loopback** |
 | `%LOCALAPPDATA%\Grinch` | Settings, Profile, HUD-Positionen |
 | `%LOCALAPPDATA%\Grinch\debug.log` | nur mit `GRINCH_DEBUG=1` |
-| Defender | **wird anschlagen** (Manual-Map-Injektor). Ausnahme **nur in der VM** setzen, niemals auf dem Host |
+| `powershell.exe` (versteckt) | erscheint beim **Beenden**: Grinch löscht seine `%TEMP%`-Kopie über ein unsichtbares PowerShell-Skript (`Wait-Process` + `Remove-Item`). Das ist Selbstreinigung, kein Angriff — nicht als Alarm werten |
+| Port | nicht nur 7866: Grinch sucht 7866–7875 durch (`SO_EXCLUSIVEADDRUSE`) |
+| Defender | **wird anschlagen** (Manual-Map-Injektor + verstecktes PowerShell). Ausnahme **nur in der VM** setzen, niemals auf dem Host |
 
 **Nicht** verwenden: eine fremde, fertige `Grinch.exe` von irgendwo. Im ZIP ist keine
 EXE enthalten — wenn dir jemand eine schickt, ist sie nicht das, was ich geprüft habe.

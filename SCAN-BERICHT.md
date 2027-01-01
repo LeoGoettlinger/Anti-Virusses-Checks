@@ -790,3 +790,105 @@ git tag v1.0.3-grinch && git push origin refs/tags/v1.0.3-grinch  # Grinch -> Dr
 `workflow_dispatch` funktioniert erst, wenn die Datei auf dem Default-Branch liegt;
 bis dahin ist der Tag-Trigger der Weg. Für Grinch gibt es zusätzlich den Schalter
 `build_grinch=true`.
+
+---
+
+## 18. Achte Prüfrunde: Build-Kette und Grinch im Detail
+
+Nachdem alle vier Projekte durchgearbeitet waren, ging es in dieser Runde um die Teile,
+die man beim reinen „Virenscan" nie anschaut: **wie entstehen die Artefakte** und
+**was macht das systemnächste Programm (Grinch) Byte für Byte**.
+
+### 18.1 Dependency-Pinning der Build-Ketten
+
+| Projekt | Gradle/Toolchain | Distributions-Pinning | Lockfile / Verification | Fremde Repos |
+|---|---|---|---|---|
+| Donut | Wrapper 9.2.1 | **nein** — kein `distributionSha256Sum` | nein | keine |
+| Spectre | eigener Download in `build.ps1` | **ja** — SHA-256 gegen `<url>.sha256` | nein | keine |
+| Grinch | MSVC/CMake, nichts wird geladen | n/v (keine Downloads) | n/v — ImGui + MinHook in `vendor/` | keine |
+
+Konkret bei Donut: `distributionUrl=https://services.gradle.org/distributions/gradle-9.2.1-bin.zip`
+steht ohne `distributionSha256Sum` da. `validateDistributionUrl=true` prüft nur, dass die
+URL auf gradle.org zeigt — wer DNS oder den Distributionsserver kompromittiert, schiebt
+beim ersten Build fremden Code unter. Spectre macht es an dieser Stelle richtig.
+In beiden Fällen gilt: Repository nur `https://maven.fabricmc.net/`, **keine dynamischen
+Versionsangaben** (`+`, `latest.release`), aber auch **kein** `verification-metadata.xml` —
+die Abhängigkeiten selbst sind also nicht kryptografisch gepinnt.
+
+### 18.2 Grinch: was beim Start wirklich auf die Platte geht
+
+Grinch besteht aus 72 eigenen C++-Dateien (26.931 Zeilen ohne `vendor/`). Der Loader
+enthält drei **RCDATA-Ressourcen**: die externe Client-EXE, die Injektions-DLL und das
+Agent-JAR. Der Ablauf ist vollständig nachlesbar:
+
+```
+FindResourceW(RT_RCDATA) → Bytes in den Speicher
+dropToTemp()             → %TEMP%\<14 Hexzeichen>.exe   (CREATE_NEW, 8 Versuche)
+CreateProcessW(..., CREATE_NO_WINDOW | DETACHED_PROCESS, "--pid <Ziel>")
+```
+
+Beim Beenden räumt es sich selbst weg: `runningFromTemp()` erkennt das eigene Muster
+(18 Zeichen, 14 Hex + `.exe`, Pfad unter `%TEMP%`) und `spawnDeleteWhenExit()` startet
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command
+  "Wait-Process -Id <pid>; Start-Sleep -Milliseconds 500;
+   for ($i=0; $i -lt 30; $i++) { if (-not (Test-Path '...')) { break };
+     Remove-Item -LiteralPath '...' -Force; Start-Sleep -Milliseconds 250 }"
+```
+
+Das ist der Grund, warum Virenscanner bei Grinch anschlagen: verstecktes PowerShell plus
+`Remove-Item` ist ein klassisches Anti-Forensik-Muster. Hier ist es aber *Selbstreinigung* —
+und der Kommentar im Code sagt das offen („Leaves nothing behind on disk").
+
+**Persistenz: keine.** 0 Treffer für `RegSetValue`, `…\CurrentVersion\Run`, `schtasks`,
+`CreateService` oder Autostart-Ordner. Das Debug-Log existiert nur mit `GRINCH_DEBUG=1`.
+
+### 18.3 Grinch: was ausdrücklich *nicht* drin ist
+
+| Technik | Ergebnis |
+|---|---|
+| VM-/Sandbox-Erkennung (CPUID, VMware, VirtualBox, QEMU, Wine) | **0 Treffer** |
+| Anti-Debug (`NtQueryInformationProcess`, PEB, `ThreadHideFromDebugger`, `int 3`) | **0 Treffer** |
+| Anti-Analyse durch Zeitmessung | 0 (das eine `GetTickCount` ist ein Log-Zeitstempel) |
+| Ausgehende Verbindungen | keine — `WSAStartup`/`socket` nur in `ExternalGame.cpp` |
+
+Das einzige `IsDebuggerPresent` im ganzen Projekt ist das **Gegenteil** von Anti-Debug:
+
+```cpp
+// Only a debugger makes OutputDebugStringA useful, and one attached swallows
+// its informational raise itself. Without one the raise is pure risk: ...
+if (IsDebuggerPresent()) { OutputDebugStringA("[GRINCH] "); ... }
+```
+
+Es wird nur geloggt, *wenn* ein Debugger dranhängt — sonst würde die Exception den
+Injektions-Start gefährden. Sauber begründete Technik, kein Tarnverhalten.
+
+### 18.4 Ein echter Schwachpunkt: der Agent-Kanal ist unauthentifiziert
+
+```cpp
+addr.sin_addr.s_addr = htonl(0x7F000001); // 127.0.0.1 only
+setsockopt(listenSock_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, ...);
+for (int port = preferredPort; port < preferredPort + 10 && !bound; port++) { ... }
+...
+SOCKET s = accept(l, ...);
+SOCKET old = connSock_.exchange(s);     // <-- keine Prüfung, wer da kommt
+```
+
+Positiv: ausschließlich Loopback (`0x7F000001`), exklusiver Bind, Port-Walk +1..+9
+(also 7866–7875), Backlog 1. **Aber:** der Accept-Pfad prüft nichts — kein Token, kein
+Handshake, keine PID-Prüfung. Jeder lokale Prozess, der den Port erreicht, wird als
+„Agent" übernommen und bekommt den Kommandokanal. Für ein Cheat-Tool mit lokalem GUI
+ist das ein Angriffsvektor von innen (jede andere Malware auf demselben Rechner könnte
+den Kanal übernehmen), kein Risiko von außen.
+
+### 18.5 Ergebnis der achten Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Build-Kette | Gradle-Distributions-Pinning | 🟡 Donut ohne SHA-256, Spectre mit |
+| Build-Kette | Fremde Repos / dynamische Versionen | 🟢 keine |
+| Grinch | %TEMP%-Dropping + Selbstlöschung | 🟠 vorhanden, dokumentiert, ohne Persistenz |
+| Grinch | Anti-Debug / Anti-VM | 🟢 0 Treffer (das eine `IsDebuggerPresent` ist Logging) |
+| Grinch | Netzwerk | 🟢 nur Loopback 127.0.0.1:7866–7875 |
+| Grinch | Agent-Kanal | 🟠 **unauthentifiziert** |
