@@ -972,3 +972,141 @@ Binärcode importiert auch keine Netzwerk-DLL. Zwei unabhängige Belege für die
 | Artefakt-Lizenz | Sources-JARs im Release (GPL-Pflicht) | 🟢 erfüllt |
 | Grinch.exe | PE-Header, Subsystem, Importe | 🟢 nur GUI/System-DLLs, keine Netzwerk-/Registry-Importe |
 | Donut-Metadaten | Lizenzliste vs. LICENSE-Datei | 🟡 vier Lizenzen, nicht nur MIT |
+
+---
+
+## 20. Zehnte Prüfrunde: Kuros Payload-Pipeline ausgeführt
+
+Die letzte Blackbox war Kuros Verhalten zur Laufzeit: Was startet das Mod auf dem
+Rechner, und was macht es mit dem Netzwerk? Statt den Bytecode nur zu lesen, wurde
+der Interpreter aus `analyse/` so erweitert, dass er **Prozessaufrufe abfängt statt
+ausführt**. Was unten steht, ist das, was Kuro wirklich aufgerufen hätte — Byte für
+Byte aus dem echten Bytecode, mit drei verschiedenen `os.name`-Werten.
+
+Reproduzierbar: `python3 analyse/run10_http.py --procs --handlers`
+(neuer Disassembler mit aufgelöstem Konstantenpool: `analyse/jdis2.py`)
+
+### 20.1 Was Kuro startet — drei Plattformen, ein Muster
+
+| `os.name` | abgefangener Aufruf |
+|---|---|
+| `windows 11` | `rundll32`, `url.dll,FileProtocolHandler`, `https://kuroplus.dev/activate?code=…` |
+| `mac os x` | `open`, `https://kuroplus.dev/activate?code=…` |
+| `linux` | `xdg-open`, `https://kuroplus.dev/activate?code=…` |
+
+Das ist der klassische „öffne diese URL im Standardbrowser"-Aufruf. Entscheidend ist,
+**wie** er gebaut wird:
+
+```java
+new ProcessBuilder(String[]{"rundll32", "url.dll,FileProtocolHandler", url})
+    .redirectOutput(DISCARD)
+    .redirectError(DISCARD)
+    .start();
+process.waitFor(1, TimeUnit.SECONDS);
+return process.exitValue() == 0;
+```
+
+- **Keine Shell.** Kein `cmd /c`, kein `powershell -Command`, kein `sh -c`. Das
+  Kommando ist ein String-Array, die URL ein eigenes Argument — damit gibt es keine
+  Injection-Fläche, selbst wenn die URL Anführungszeichen oder `&` enthält.
+- **Timeout 1 Sekunde**, Ausgabe verworfen, Rückgabe = „hat funktioniert".
+- Kein `curl`, kein Download, keine Datei — es wird nur ein Browser geöffnet.
+
+Für Virenscanner ist `rundll32` trotzdem ein rotes Tuch (es ist ein beliebter
+Missbrauchspfad). Hier ist die Verwendung aber die dokumentierte: `url.dll` mit
+`FileProtocolHandler` ist der Standardweg, um eine URL zu öffnen.
+
+### 20.2 Der lokale HTTP-Server — an Loopback gebunden
+
+Kuro startet tatsächlich einen HTTP-Server. Die entscheidende Stelle im Konstruktor
+von `kb/a/ka0cdcad4cbc1b477`:
+
+```
+ 94 new java/net/InetSocketAddress
+ 98 ldc "127.0.0.1"        ← Bind-Adresse
+100 iconst_0               ← Port 0 = Betriebssystem vergibt
+104 bipush 8               ← Backlog
+106 invokestatic HttpServer.create(InetSocketAddress, int)
+```
+
+Damit ist die wichtigste Frage beantwortet: **`127.0.0.1`, nicht `0.0.0.0`.** Der Port
+ist dynamisch (ephemer), wird per `getAddress().getPort()` ausgelesen und in die
+Redirect-URI eingesetzt — genau so schreibt es RFC 8252 für native Apps vor.
+
+Drei Kontexte werden registriert:
+
+| Pfad | Zweck |
+|---|---|
+| `/setup` | Setup-Seite („Sign in to KuroPlus" / „Play Kuro Free") |
+| `/callback` | OAuth-Rücksprung mit Autorisierungscode |
+| `/callback/free` | Rücksprung für den Free-Zweig |
+
+Und der Server wird wieder abgeschaltet: `close()` ruft `HttpServer.stop(0)`, aufgerufen
+an **vier** Stellen in `kb/a/k8c7fdb61ef8db6a0` — also in jedem Ausgang des Login-Flows
+(Erfolg, Abbruch, Fehler, Ausnahme). Kein dauerhaft offener Port.
+
+### 20.3 Der Login-Flow ist standardkonform abgesichert
+
+Die entschlüsselte Authorize-URL (ConstantDynamic, im Klartext erst zur Laufzeit):
+
+```
+/oauth/authorize?response_type=code&client_id=kuroplus-fabric
+  &code_challenge_method=S256&code_challenge=<…>&state=<…>&device=<…>&redirect_uri=<…>
+```
+
+Dazu im Konstruktor:
+
+```java
+Base64.getUrlEncoder().withoutPadding()
+MessageDigest.getInstance("SHA-256")
+    .digest(verifier.getBytes(US_ASCII))   // → code_challenge
+```
+
+Das ist **PKCE mit S256** (RFC 7636): `BASE64URL(SHA256(verifier))` ohne Padding. Plus:
+
+- **`state`** vorhanden → CSRF-Schutz für den Callback.
+- **`device`** → der Code wird an dieses Gerät gebunden.
+- Nach dem Rücksprung räumt `window.history.replaceState(null, '', pathname)` den Code
+  aus der Adresszeile, damit er nicht in der Browser-History landet.
+- Das `postMessage` an das Setup-Fenster ist dreifach geprüft:
+
+```js
+if (event.origin !== window.location.origin || !signInTab ||
+    event.source !== signInTab || event.data !== 'kuro-sign-in-complete') return;
+```
+
+Origin, Fenster-Referenz **und** Nachrichteninhalt müssen stimmen. Das ist mehr, als
+die meisten Web-Tutorials zeigen.
+
+### 20.4 Der direkte Vergleich mit Grinch
+
+Beide Programme öffnen einen Port auf dem eigenen Rechner. Der Unterschied ist der
+Unterschied zwischen „gemacht" und „richtig gemacht":
+
+| | Grinch | Kuro |
+|---|---|---|
+| Bind-Adresse | `127.0.0.1` | `127.0.0.1` |
+| Port | fest 7866–7875 (Walk) | dynamisch (0) |
+| Backlog | 1 | 8 |
+| Authentifizierung | **keine** — `accept()` und fertig | PKCE S256 + `state` + Gerätebindung |
+| Laufzeit | dauerhaft, solange das Spiel läuft | nur während des Login-Fensters, dann `stop(0)` |
+| Wer darf rein | jeder lokale Prozess | nur der Browser mit gültigem Code+State |
+
+Bei Grinch hatte ich in Abschnitt 18 den unauthentifizierten Kanal als Schwachpunkt
+notiert. Bei Kuro ist genau dieses Problem gelöst — mit dem Standard, der dafür
+existiert.
+
+### 20.5 Ergebnis der zehnten Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Prozessaufrufe | 3 Plattformen ausgeführt (Stub) | 🟢 nur Browser-Öffnen, keine Shell, Timeout 1 s |
+| HTTP-Server | Bind-Adresse, Port, Backlog im Bytecode | 🟢 `127.0.0.1`, ephemer, Backlog 8 |
+| Server-Lebensdauer | `stop(0)` an 4 Stellen | 🟢 wird in jedem Ausgang beendet |
+| Login-Sicherheit | PKCE S256, `state`, Gerätebindung, Origin-Check | 🟢 RFC 8252/7636 konform |
+| AV-Relevanz | HTTP-Server + `rundll32` im Spielprozess | 🟡 erklärbare Heuristik-Treffer |
+
+**Gesamturteil Kuro bleibt 🟠** — nicht wegen eines Befunds, sondern wegen der
+fehlenden Quellen (GPL-2.0-only, kein Code einsehbar). Was einsehbar ist, ist
+handwerklich sauber: kein Stealer, kein Persistenz-Mechanismus, kein ungeschützter
+Kanal, und der eine Prozessaufruf ist der Browser.

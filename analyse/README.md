@@ -47,3 +47,15 @@ Der Interpreter führt Fremdcode in einem Python-Prozess aus; die Ersatzschicht
 erlaubt **keinen** Datei-, Netzwerk- oder Prozesszugriff außer dem Lesen des
 übergebenen JAR. Das JAR selbst sollte trotzdem **nie** mit einem echten Java
 gestartet werden — dafür gibt es keinen Grund.
+
+## Runde 10 — Prozessaufrufe und HTTP-Server (Abschnitt 20)
+
+```bash
+python3 analyse/run10_http.py --procs      # ProcessBuilder-Aufrufe je os.name
+python3 analyse/run10_http.py --handlers   # HTTP-Kontexte + OAuth-Strings
+python3 analyse/jdis2.py <klasse.class> [methode]   # Disassembler mit CP-Auflösung
+```
+
+`--procs` führt **nichts** aus: `ProcessBuilder.start()` ist durch einen Stub ersetzt,
+der das Kommando nur protokolliert. Erwartete Ausgabe: `rundll32`/`open`/`xdg-open`
+mit der jeweiligen URL.
