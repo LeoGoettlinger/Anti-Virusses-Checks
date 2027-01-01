@@ -48,6 +48,8 @@ def parse_imports(txt):
         s = line.strip()
         if not s or any(k in s for k in SKIP):
             continue
+        if s.lower().startswith('summary'):
+            break
         toks = s.split()
         if len(toks) == 1 and re.fullmatch(r'\S+\.(?:dll|DLL)', toks[0]):
             cur = toks[0]
@@ -57,7 +59,7 @@ def parse_imports(txt):
             continue
         if all(hexre.match(t) for t in toks[:-1]):
             name = toks[-1]
-            if not hexre.match(name):
+            if not hexre.match(name) and not name.startswith('.'):
                 out[cur].append(name)
     return out
 
@@ -77,6 +79,28 @@ NOTABLE = {
     'USER32.dll': 'Fenster/Eingabe',
     'KERNEL32.dll': 'Systemkern',
 }
+
+
+def extract_block(txt, dll, limit=14):
+    """Originalzeilen des Import-Blocks einer DLL (fuer den Beweis-Auszug)."""
+    out, grab = [], False
+    for line in txt.splitlines():
+        st = line.strip()
+        if st.lower().startswith(dll.lower()):
+            grab = True
+            out.append(st)
+            continue
+        if grab:
+            if not st:
+                if len(out) > 1:
+                    break
+                continue
+            if re.fullmatch(r'\S+\.(?:dll|DLL)', st):
+                break
+            out.append(line.rstrip())
+            if len(out) >= limit:
+                break
+    return out
 
 
 def main(folder, out_path=None):
@@ -154,6 +178,19 @@ def main(folder, out_path=None):
                 out('  ' + f)
         out('```')
         out('</details>')
+
+        # DLLs ohne erkannte Funktionsnamen: Originalzeilen zeigen (Beweis statt Behauptung)
+        empty = [d for d in imps if not imps[d]]
+        for dll in empty:
+            raw = extract_block(read(ip), dll)
+            if raw:
+                out('')
+                out(f'**Rohdaten zu `{dll}` in `{n}`** (kein Funktionsname im Import-Table):')
+                out('')
+                out('```')
+                for line in raw:
+                    out(line)
+                out('```')
     _flush(lines, out_path)
     return 0
 
