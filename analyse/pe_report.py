@@ -7,7 +7,7 @@ Erwartet im angegebenen Ordner:
     <datei>.headers.txt Ausgabe von `dumpbin /HEADERS`
     <datei>.imports.txt Ausgabe von `dumpbin /IMPORTS`
 
-Aufruf:  python analyse/pe_report.py <ordner>
+Aufruf:  python analyse/pe_report.py <ordner> [ausgabedatei.md]
 """
 import sys, os, re, glob
 
@@ -79,7 +79,10 @@ NOTABLE = {
 }
 
 
-def main(folder):
+def main(folder, out_path=None):
+    lines = []
+    def out(s=''):
+        lines.append(s)
     hashes = {}
     hp = os.path.join(folder, 'hashes.txt')
     if os.path.exists(hp):
@@ -91,31 +94,33 @@ def main(folder):
     names = sorted({os.path.basename(p).replace('.headers.txt', '')
                     for p in glob.glob(os.path.join(folder, '*.headers.txt'))})
     if not names:
-        print('## Grinch — automatische Prüfung im Build\n')
-        print('_Keine dumpbin-Rohdaten gefunden._')
+        out('## Grinch — automatische Prüfung im Build')
+        out('')
+        out('_Keine dumpbin-Rohdaten gefunden._')
+        _flush(lines, out_path)
         return 1
 
-    print('## Grinch — automatische Prüfung im Build\n')
-    print('Gebaut aus `Grinch-main.zip` auf einem GitHub-Windows-Runner (MSVC x64).')
-    print('**Keine Lizenz im Projekt** — nur für den Eigengebrauch, nicht veröffentlichen.\n')
+    out('## Grinch — automatische Prüfung im Build\n')
+    out('Gebaut aus `Grinch-main.zip` auf einem GitHub-Windows-Runner (MSVC x64).')
+    out('**Keine Lizenz im Projekt** — nur für den Eigengebrauch, nicht veröffentlichen.\n')
 
-    print('| Datei | Größe | SHA-256 | Architektur | Subsystem |')
-    print('|---|---|---|---|---|')
+    out('| Datei | Größe | SHA-256 | Architektur | Subsystem |')
+    out('|---|---|---|---|---|')
     info = {}
     for n in names:
         h = hashes.get(n, ('?', '?'))
         arch, sub = parse_headers(read(os.path.join(folder, n + '.headers.txt')))
         info[n] = (arch, sub)
-        print(f'| `{n}` | {h[0]} B | `{h[1]}` | {arch or "?"} | {sub or "?"} |')
+        out(f'| `{n}` | {h[0]} B | `{h[1]}` | {arch or "?"} | {sub or "?"} |')
 
     for n in names:
         ip = os.path.join(folder, n + '.imports.txt')
         if not os.path.exists(ip):
             continue
         imps = parse_imports(read(ip))
-        print(f'\n### Importe: `{n}`\n')
-        print('| DLL | Bedeutung | Funktionen |')
-        print('|---|---|---|')
+        out(f'\n### Importe: `{n}`\n')
+        out('| DLL | Bedeutung | Funktionen |')
+        out('|---|---|---|')
         for dll in sorted(imps, key=str.lower):
             note = NOTABLE.get(dll, '')
             fns = imps[dll]
@@ -123,7 +128,7 @@ def main(folder):
             for f in fns:
                 if f not in seen:
                     seen.append(f)
-            print(f'| `{dll}` | {note} | {", ".join(seen[:14])}'
+            out(f'| `{dll}` | {note} | {", ".join(seen[:14])}'
                   + (' …' if len(seen) > 14 else '') + ' |')
 
         # auffaellige Funktionen hervorheben
@@ -135,12 +140,36 @@ def main(folder):
                'CreateService', 'WinExec', 'ShellExecuteW', 'CreateProcessW']
         hot = [h for h in HOT if h in flat]
         if hot:
-            print(f'\n**Relevante Funktionen:** {", ".join("`"+h+"`" for h in hot)}\n')
+            out('')
+            out(f'**Relevante Funktionen:** {", ".join("`"+h+"`" for h in hot)}')
+
+        # vollstaendige Liste, damit nichts gekuerzt ist
+        out('')
+        out(f'<details><summary>alle importierten Funktionen ({len(flat)})</summary>')
+        out('')
+        out('```')
+        for dll in sorted(imps, key=str.lower):
+            out(dll)
+            for f in sorted(set(imps[dll])):
+                out('  ' + f)
+        out('```')
+        out('</details>')
+    _flush(lines, out_path)
     return 0
+
+
+def _flush(lines, out_path):
+    text = '\n'.join(lines) + '\n'
+    if out_path:
+        with open(out_path, 'w', encoding='utf-8', newline='\n') as fh:
+            fh.write(text)
+        print(f'{out_path} geschrieben ({len(text)} Bytes, {len(lines)} Zeilen)')
+    else:
+        sys.stdout.write(text)
 
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        print(__doc__)
+        out(__doc__)
         sys.exit(1)
-    sys.exit(main(sys.argv[1]))
+    sys.exit(main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None))

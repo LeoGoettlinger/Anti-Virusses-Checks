@@ -160,10 +160,12 @@ jobs:
       - name: Prüfbericht bauen
         shell: pwsh
         working-directory: src-grinch/Grinch-main
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
-          python "$env:GITHUB_WORKSPACE/analyse/pe_report.py" pe |
-            Out-File -Encoding utf8 GRINCH-PRUEFUNG.md
-          Get-Content GRINCH-PRUEFUNG.md
+          # Python schreibt direkt in die Datei (kein Pipe: sonst gehen Umlaute verloren)
+          python "$env:GITHUB_WORKSPACE/analyse/pe_report.py" pe GRINCH-PRUEFUNG.md
+          Get-Content -Encoding utf8 GRINCH-PRUEFUNG.md | Select-Object -First 20
 
       # Kein upload-artifact: ein oeffentliches Artefakt waere Weitergabe eines
       # Projekts ohne LICENSE-Datei. Der Build geht direkt in ein Draft-Release,
