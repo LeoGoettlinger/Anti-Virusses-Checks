@@ -141,43 +141,28 @@ jobs:
           Get-ChildItem src-grinch/Grinch-main/build-release -Recurse -Include *.exe,*.dll |
             Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: PE-Analyse aller Binärdateien (EXE + DLL)
+      - name: dumpbin-Rohdaten sammeln (EXE + DLL)
         shell: pwsh
         working-directory: src-grinch/Grinch-main
         run: |
-          $md = @("## Grinch — automatische Prüfung im Build", "",
-                  "Gebaut aus ``Grinch-main.zip`` auf einem GitHub-Windows-Runner (MSVC x64).",
-                  "**Keine Lizenz im Projekt** — nur für den Eigengebrauch, nicht veröffentlichen.", "")
-
-          $bins = Get-ChildItem -Path build-release -Include *.exe,*.dll -File -Recurse |
-                  Sort-Object Name
-          if (-not $bins) { throw "keine Binärdateien in build-release gefunden" }
-
-          $md += "| Datei | Größe | SHA-256 | Architektur | Subsystem |"
-          $md += "|---|---|---|---|---|"
+          New-Item -ItemType Directory -Force -Path pe | Out-Null
+          $bins = Get-ChildItem -Path build-release -Recurse -File |
+                  Where-Object { $_.Extension -eq '.exe' -or $_.Extension -eq '.dll' }
+          if (-not $bins) { throw "keine Binaerdateien in build-release" }
           foreach ($f in $bins) {
-            $sha  = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
-            $hdr  = dumpbin /HEADERS $f.FullName
-            $arch = (($hdr | Select-String 'machine \(').Line -join ' ').Trim()
-            $sub  = (($hdr | Select-String 'subsystem' | Select-Object -First 1).Line -join ' ').Trim()
-            $md += "| ``$($f.Name)`` | $($f.Length) | ``$sha`` | $arch | $sub |"
+            dumpbin /HEADERS $f.FullName | Out-File -Encoding utf8 "pe/$($f.Name).headers.txt"
+            dumpbin /IMPORTS $f.FullName | Out-File -Encoding utf8 "pe/$($f.Name).imports.txt"
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$($f.Name) $($f.Length) $h" | Out-File -Encoding utf8 -Append "pe/hashes.txt"
           }
+          Get-ChildItem pe | Select-Object Name, Length | Format-Table
 
-          foreach ($f in $bins) {
-            $md += ""
-            $md += "### Importe: ``$($f.Name)``"
-            $md += ""
-            $md += "```"
-            $imp = dumpbin /IMPORTS $f.FullName
-            $curdll = $null
-            foreach ($line in $imp) {
-              if ($line -match '^\s{4}(\S+\.(dll|DLL))') { $curdll = $matches[1]; $md += ""; $md += "[$curdll]" }
-              elseif ($line -match '^\s+[0-9A-F]+\s+([0-9A-F]+)\s+(\S+)') { $md += "  " + $matches[2] }
-            }
-            $md += "```"
-          }
-
-          $md | Out-File -Encoding utf8 GRINCH-PRUEFUNG.md
+      - name: Prüfbericht bauen
+        shell: pwsh
+        working-directory: src-grinch/Grinch-main
+        run: |
+          python "$env:GITHUB_WORKSPACE/analyse/pe_report.py" pe |
+            Out-File -Encoding utf8 GRINCH-PRUEFUNG.md
           Get-Content GRINCH-PRUEFUNG.md
 
       # Kein upload-artifact: ein oeffentliches Artefakt waere Weitergabe eines
