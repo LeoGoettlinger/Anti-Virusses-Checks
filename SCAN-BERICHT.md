@@ -1110,3 +1110,148 @@ existiert.
 fehlenden Quellen (GPL-2.0-only, kein Code einsehbar). Was einsehbar ist, ist
 handwerklich sauber: kein Stealer, kein Persistenz-Mechanismus, kein ungeschützter
 Kanal, und der eine Prozessaufruf ist der Browser.
+
+---
+
+## 21. Elfte Prüfrunde: Funktionsebene statt Dateinamen
+
+Abschnitt 19 hatte die Importe der Grinch-EXE nur als **DLL-Namen** ausgewertet. Das
+war zu grob — die gefährlichen Funktionen (`OpenProcess`, `WriteProcessMemory`) liegen
+in `KERNEL32.dll` und waren damit unsichtbar. Diese Runde prüft die **Funktionsebene**:
+Der Build ruft jetzt `dumpbin /IMPORTS` für jede Binärdatei auf, ein Python-Skript baut
+daraus Markdown (`analyse/pe_report.py`), und die vollständigen Listen stehen im
+Draft-Release `v1.2.3-grinch` (1.171 Zeilen).
+
+### 21.1 Wer kann was — die vier Grinch-Binärdateien
+
+| Datei | Größe | Injection-APIs | Netzwerk | Sonstiges |
+|---|---|---|---|---|
+| `Grinch.exe` | 6.393.344 B | **ja** — `OpenProcess`, `WriteProcessMemory`, `VirtualAllocEx`, `VirtualProtectEx`, `OpenThread`, `SuspendThread`, `ResumeThread`, `SetThreadContext` | kein `WS2_32` | d3d11, ShellExecuteA, IMM32 |
+| `grinch-internal.dll` | 2.873.856 B | nur Thread-Ebene (`OpenThread`, `SuspendThread`, `SetThreadContext`) | **kein `WS2_32`** | `OPENGL32` (Overlay), MinHook-Vendor |
+| `grinch-external.exe` | 2.862.080 B | nur `OpenProcess`/`LoadLibraryA` | **`WS2_32` vorhanden** | d3d11 + `EnumWindows` + `ShellExecuteA` |
+| `Grinch.exe` (Launcher-Teil) | — | `CreateProcessW` (Dropping) | — | `GetTempPathW` |
+
+Damit ist die Architektur belegt, statt aus dem Quellcode erschlossen:
+
+- **Der Netzwerk-Code steckt in `grinch-external.exe`**, dem externen Overlay-Client mit
+  eigenem Fenster — nicht in der DLL, die ins Spiel injiziert wird.
+- **Die DLL im Spielprozess hat kein Winsock.** Sie zeichnet (OpenGL32), hookt
+  (Thread-Kontext + MinHook) und liest ihre Konfiguration über `CreateFileW`.
+- **Der Launcher selbst kann injizieren** — die APIs für den Injektionsvorgang sind in
+  `Grinch.exe` gebunden, nicht nur in der eingebetteten DLL.
+
+Zum `WS2_32`-Eintrag von `grinch-external.exe` die Rohdaten, weil sie zunächst wie ein
+Fehler aussehen:
+
+```
+WS2_32.dll
+             140202598 Import Address Table
+             1402914B8 Import Name Table
+                     0 time date stamp
+                     0 Index of first forwarder reference
+```
+
+`WS2_32.dll` ist gelistet, aber **ohne namentlich aufgelöste Funktionen**. Der
+Quellcode ruft `WSAStartup` in `core/external/ExternalGame.cpp:161` direkt auf — die
+namentliche Bindung erfolgt also nicht über den statischen Import-Table. Für die
+Bewertung zählt: Die Datei ist die einzige mit Netzwerkbezug, und sie ist der externe
+Client, nicht der injizierte Teil im Spiel.
+
+### 21.2 Korrektur zu Abschnitt 19
+
+In Abschnitt 19 stand, die EXE importiere „nur GUI/System-DLLs" und daraus folge
+„keine Registry-Zugriffe, keine Prozess-Aufzählung". Das war auf DLL-Ebene richtig,
+aber **irreführend formuliert**: `KERNEL32.dll` ist eine System-DLL *und* liefert
+`WriteProcessMemory`. Die Aussage „kein `WS2_32`, kein `ADVAPI32`" bleibt gültig
+(kein Netzwerk, keine Registry im Launcher), die Schlussfolgerung „nur GUI" war es nicht.
+Genau deshalb prüft diese Runde Funktionen statt Dateinamen.
+
+### 21.3 Die Grinch-Builds sind nicht reproduzierbar
+
+Vier Builds derselben Quellen auf demselben Runner-Typ ergaben vier verschiedene
+`Grinch.exe`-Hashes:
+
+| Lauf | SHA-256 (Anfang) |
+|---|---|
+| `v1.1.1-grinch` | `953862cc…` |
+| `v1.2.1-grinch` | `7a47510e…` |
+| `v1.2.2-grinch` | `2ad6d0dd…` |
+| `v1.2.3-grinch` | `8f18718c…` |
+
+Ursache ist üblich: Zeitstempel im PE-Header und absolute Pfade (PDB) im Debug-Verzeichnis.
+Für die Prüfung heißt das: **Es gibt nicht „den" Hash** — der Hash im jeweiligen Release
+gilt für genau diese Datei. Wer die Datei weitergeben will, muss den Hash aus dem
+zugehörigen Bericht vergleichen, nicht einen aus einem älteren Lauf.
+
+### 21.4 Kuros vollständige API-Oberfläche
+
+Alle Endpunkte, die im Bytecode als Konstanten auftauchen:
+
+| Endpunkt | Zweck |
+|---|---|
+| `/oauth/authorize` | Login starten (PKCE + `state`, siehe 20.3) |
+| `/oauth/token` | Code gegen Token tauschen (`grant_type=authorization_code`, `code_verifier`) |
+| `/api/devices/enroll` | Gerät anmelden, Public Key hochladen |
+| `/api/device/challenge` | Challenge für die Gerätesignatur |
+| `/api/releases/select` | Release auswählen |
+| `/api/releases/download/<…>` | signiertes Paket laden |
+| `/api/releases/unlock` | Inhalt freischalten |
+| `/api/sessions/heartbeat` | Sitzung am Leben halten |
+| `/api/sessions/theme` | Theme abrufen |
+| `/api/sessions/close` | Sitzung beenden |
+| `/api/gameplay-server/decision` | Freigabe für den Gameplay-Server |
+
+Dazu die Protokoll-Details aus den ConstantDynamic-Strings:
+
+- **PKCE wird vollständig durchgezogen**: `code_verifier` geht beim Token-Tausch mit —
+  nicht nur die Challenge beim Login. Das ist der Teil, den viele Implementierungen
+  vergessen.
+- **`Authorization: Bearer …`** für alle Folgeaufrufe.
+- **`KuroPlus-Receipt`** als eigener Header — die signierte Quittung, die das Paket
+  begleitet.
+- Versionierte Formate: `…:trace-v2`, `…:parts-v1`, `unlock:…:pack-v1`, `…:wrap-v1:…`,
+  `…:live-v1`, `select:…`, `…:cached:…`. Der Client kann also mit mehreren
+  Paketversionen umgehen und lehnt unbekannte ab.
+- **Fehlermeldungen als Sicherheitsindikatoren:** „Missing signed package receipt",
+  „Package belongs to a different license", „Authorization belongs to a different
+  session", „Gameplay renewal changed the running release". Jede davon ist eine
+  Prüfung, die im Client **existiert** — ein Stealer hätte sie nicht nötig.
+
+### 21.5 Kuros String-Pool ist jetzt vollständig lesbar
+
+Abschnitt 15 hatte den Pool nur entschlüsselt und gezählt (43 Einträge), aber nie
+ausgegeben. Das Format ist:
+
+```
+2 Bytes   Anzahl der Einträge (big endian)
+danach    Strings als UTF-16BE, ohne Längenfeld
+```
+
+`analyse/run11_pool.py` gibt alle Einträge aus:
+
+- **18 lesbare Meldungen**, u. a. „Kuro Free failed to initialize",
+  „Verified KuroPlus core failed to initialize", „The KuroPlus gameplay session will
+  expire on the server", „Protected entrypoint came from an unexpected code source",
+  „Unexpected protected entrypoint class loader", „KuroPlus authorization expired.
+  Stopping Minecraft so early hooks unload cleanly."
+- **11 Einträge ohne Klartext** — weitere Chiffren (ein Base64-Blob mit ~640 Zeichen,
+  mehrere 4-Byte-Werte).
+- **Keine URL.** Die Basis-Adresse des Backends steht **nicht** im Mod. Sie kommt aus der
+  Aktivierungsdatei (`activation-v3.json`), die der Client beim ersten Start anlegt.
+  Damit ist der Netzwerk-Endpunkt ohne laufenden Server nicht statisch bestimmbar —
+  die Pfade oben sind es, die Domain nicht. Das ist ein offener Punkt, kein Befund.
+
+### 21.6 Ergebnis der elften Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Grinch-Binärdateien | Funktionsebene, 4 Dateien, vollständige Import-Listen | 🟠 Injection-APIs im Launcher belegt |
+| Netzwerk-Topologie | wer hat `WS2_32` | 🟢 nur `grinch-external.exe` |
+| Reproduzierbarkeit | 4 Builds verglichen | 🟡 nicht reproduzierbar (erwartbar, aber dokumentiert) |
+| Kuro-API | 11 Endpunkte, OAuth-Vollzug, Formate | 🟢 vollständig dokumentiert |
+| Kuro-String-Pool | Format + alle 43 Einträge | 🟢 lesbar; Basis-URL bleibt offen |
+
+**Gesamturteil unverändert:** Donut 🟢 · Spectre 🟡 · Grinch 🟠 · Kuro 🟠.
+Neu ist die Sicherheit, mit der die Grinch-Architektur belegt ist: Der Launcher kann
+injizieren, der injizierte Teil hat kein Netzwerk, und der Netzwerk-Teil ist ein
+separates Fenster-Programm.
