@@ -141,33 +141,42 @@ jobs:
           Get-ChildItem src-grinch/Grinch-main/build-release -Recurse -Include *.exe,*.dll |
             Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: PE-Analyse und Prüfsumme
+      - name: PE-Analyse aller Binärdateien (EXE + DLL)
         shell: pwsh
         working-directory: src-grinch/Grinch-main
         run: |
-          $exe = "build-release/Grinch.exe"
-          if (-not (Test-Path $exe)) { throw "Grinch.exe fehlt" }
-          $sha  = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-          $size = (Get-Item $exe).Length
-          $hdr  = dumpbin /HEADERS $exe
-          $dep  = dumpbin /DEPENDENTS $exe
-          $machine = (($hdr | Select-String 'machine \(').Line -join ' ').Trim()
-          $subsys  = (($hdr | Select-String 'subsystem').Line -join ' ').Trim()
-          $dlls    = (($dep | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }) -join ', ')
-          $md = @"
-          ## Grinch.exe — automatische Prüfung im Build
+          $md = @("## Grinch — automatische Prüfung im Build", "",
+                  "Gebaut aus ``Grinch-main.zip`` auf einem GitHub-Windows-Runner (MSVC x64).",
+                  "**Keine Lizenz im Projekt** — nur für den Eigengebrauch, nicht veröffentlichen.", "")
 
-          | Prüfwert | Ergebnis |
-          |---|---|
-          | Größe | $size Bytes |
-          | SHA-256 | ``$sha`` |
-          | Machine | $machine |
-          | Subsystem | $subsys |
-          | Importierte DLLs | $dlls |
+          $bins = Get-ChildItem -Path build-release -Include *.exe,*.dll -File -Recurse |
+                  Sort-Object Name
+          if (-not $bins) { throw "keine Binärdateien in build-release gefunden" }
 
-          Gebaut aus ``Grinch-main.zip`` auf einem GitHub-Windows-Runner (MSVC x64).
-          **Keine Lizenz im Projekt** — nur für den Eigengebrauch, nicht veröffentlichen.
-          "@
+          $md += "| Datei | Größe | SHA-256 | Architektur | Subsystem |"
+          $md += "|---|---|---|---|---|"
+          foreach ($f in $bins) {
+            $sha  = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $hdr  = dumpbin /HEADERS $f.FullName
+            $arch = (($hdr | Select-String 'machine \(').Line -join ' ').Trim()
+            $sub  = (($hdr | Select-String 'subsystem' | Select-Object -First 1).Line -join ' ').Trim()
+            $md += "| ``$($f.Name)`` | $($f.Length) | ``$sha`` | $arch | $sub |"
+          }
+
+          foreach ($f in $bins) {
+            $md += ""
+            $md += "### Importe: ``$($f.Name)``"
+            $md += ""
+            $md += "```"
+            $imp = dumpbin /IMPORTS $f.FullName
+            $curdll = $null
+            foreach ($line in $imp) {
+              if ($line -match '^\s{4}(\S+\.(dll|DLL))') { $curdll = $matches[1]; $md += ""; $md += "[$curdll]" }
+              elseif ($line -match '^\s+[0-9A-F]+\s+([0-9A-F]+)\s+(\S+)') { $md += "  " + $matches[2] }
+            }
+            $md += "```"
+          }
+
           $md | Out-File -Encoding utf8 GRINCH-PRUEFUNG.md
           Get-Content GRINCH-PRUEFUNG.md
 
