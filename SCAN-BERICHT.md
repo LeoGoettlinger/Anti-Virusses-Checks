@@ -1743,3 +1743,141 @@ Vier Programme, vier Antworten auf dieselbe Frage — und nur eines (Donut) läd
 Spectres 🟡 hat jetzt eine zweite Begründung: neben den Klartext-Tokens lädt der
 Client Binärcode nach und führt einen Browser im Spielprozess aus. Beides ist bei
 einem Media-Feature erwartbar; wer Spectre nutzt, sollte es wissen.
+
+---
+
+## 26. Vollständiger Sweep: alle 1.009 Dateien
+
+Bis hierher wurde gezielt geprüft, was auffiel. Diese Runde dreht es um: **alles**
+wird gescannt, nach elf Risiko-Kategorien, und das Ergebnis wird als Matrix
+festgehalten. `analyse/full_sweep.py` ist reproduzierbar.
+
+### 26.1 Der Umfang
+
+| Projekt | Dateien | Zeilen | Art |
+|---|---|---|---|
+| Grinch | 91 | 31.395 | C++ (ohne `vendor/`) + Agent/Fabric-Java |
+| Donut | 228 | 30.062 | Java |
+| Spectre | 640 | 110.077 | Java |
+| Kuro | 50 | 4.897 | Bytecode (Strings + Konstantenpool) |
+| **Summe** | **1.009** | **176.431** | |
+
+Ausgenommen sind bewusst nur Fremdbibliotheken (`vendor/`, `META-INF/jars/`) — sie
+würden die Zahlen dominieren, ohne etwas über das jeweilige Programm zu sagen. Sie
+sind separat geprüft (Abschnitt 19, 25).
+
+### 26.2 Die Matrix
+
+| Kategorie | Grinch | Donut | Spectre | Kuro |
+|---|---|---|---|---|
+| Netzwerk | 3 | 2 | 10 | 3 |
+| Prozessstart | 3 | – | 1 | 1 |
+| Injektion / Fremdprozess | 5 | – | 1 | – |
+| **Persistenz** | **–** | **–** | **–** | **–** |
+| Krypto / Signatur | 1 | 1 | 4 | 8 |
+| Code nachladen | 6 | – | 2 | – |
+| Dateisystem | 6 | 41 | 14 | 4 |
+| Systemdaten lesen | 2 | – | 3 | – |
+| Eingabe abfangen | 1 | – | – | – |
+| **Bildschirmaufnahme** | **–** | **–** | **–** | **–** |
+| **Zugangsdaten** | **–** | **–** | **–** | **–** |
+
+Die drei fett markierten Zeilen sind die wichtigste Aussage dieser Runde:
+
+> **Keines der vier Programme hat Persistenz, Bildschirmaufnahme oder Zugriff auf
+> Browser-, Wallet- oder SSH-Geheimnisse. Nicht „nicht gefunden" — die Marker sind
+> spezifisch (`CurrentVersion\Run`, `schtasks`, `CreateService`, `BitBlt`,
+> `Login Data`, `key4.db`, `wallet.dat`, `id_rsa`), und keiner trifft.**
+
+Das ist genau die Grenze zwischen „Cheat" und „Stealer". Alle vier sind auf der
+richtigen Seite.
+
+### 26.3 Die Treffer, einzeln bewertet
+
+**Grinch — Eingabe (1 Datei): `desktop/input.cpp`**
+
+```cpp
+g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, kbHook, GetModuleHandleW(nullptr), 0);
+g_msHook = SetWindowsHookExW(WH_MOUSE_LL,  msHook, GetModuleHandleW(nullptr), 0);
+```
+
+Ein globaler Tastatur- und Maus-Hook. Das ist technisch derselbe Mechanismus, den
+Keylogger benutzen — hier aber mit zwei Filtern:
+
+```cpp
+if (!(k->flags & LLKHF_INJECTED)) {                 // synthetische Events ignorieren
+  const bool gameFocused = isGameFocused(foreground);
+  if (glfwKey && (gameFocused || foreground == g_state.hwnd))
+    client().handleKey(glfwKey, down, gameFocused); // nur bei fokussiertem Spiel
+```
+
+Tasten werden **nur verarbeitet, wenn das Spielfenster im Vordergrund ist**; alles
+andere geht unverändert an `CallNextHookEx`. Es gibt keine Speicherung, keine Datei,
+keinen Socket im Hook-Pfad. Bewertung: zweckgebunden (Hotkeys im Overlay), aber
+AV-relevant — Windows meldet `WH_KEYBOARD_LL` grundsätzlich.
+
+**Grinch — Injektion (5 Dateien):** `attach.cpp`, `inject.cpp`, `inject.h`,
+`Attach.java`, `TickHook.java` — die beiden Wege aus Abschnitt 23, erwartungsgemäß.
+
+**Spectre — Injektion (1 Datei): `SpotifyWindow.java`**
+
+```java
+HANDLE process = Kernel32.INSTANCE.OpenProcess(4096, false, pid);   // 0x1000 = QUERY_INFORMATION
+Kernel32.INSTANCE.QueryFullProcessImageName(process, 0, pathBuffer, sizeInOut);
+```
+
+Das liest **nur den Pfadnamen** eines Fenster-Prozesses, um Spotify zu erkennen
+(`EnumWindows` → PID → Pfad). Kein Schreibzugriff, kein `VirtualAllocEx`. Dazu
+`SendInput` für Media-Tasten. Bewertung: legitim, aber JNA-Zugriff auf fremde
+Prozesse — auch das sehen AV-Produkte.
+
+**Spectre — Prozessstart (1 Datei im Produktivcode):** `CharacterCache.java` ruft
+`Runtime.getRuntime().availableProcessors()` — CPU-Zahl für die Thread-Pool-Größe,
+kein `exec`. Die zweite Datei ist `ShowcaseCapture` (Testcode).
+
+**Donut — Netzwerk (2 Dateien):** `VanillaOreGenerator.java` importiert lediglich
+`java.net.Proxy` (Parameter für den Weltgenerator), und ein Gametest startet einen
+lokalen Testserver. Kein Verbindungsaufbau im Client.
+
+**Kuro — Prozessstart (1 Klasse):** `ka0cdcad4cbc1b477` — der Browser-Aufruf aus
+Abschnitt 20 (`rundll32`/`open`/`xdg-open`), bereits ausgeführt und belegt.
+
+### 26.4 Fehlalarme — und warum sie im Bericht stehen
+
+Der erste Durchlauf derselben Matrix ergab bei Donut **10** Netzwerktreffer und bei
+Spectre **3** „Zugangsdaten"-Treffer. Nach dem Nachsehen:
+
+- Die Marker `send(`, `bind(`, `listen(` trafen Paket-Methoden, Keybinds und
+  Event-Listener — normale Java-Namen, kein Netzwerk.
+- Der Marker `credentials` traf eine **Variable** in `Accounts.java` und
+  `GameSession.java` (`Credentials credentials = blocking.run();`) — kein Zugriff auf
+  gespeicherte Browser-Passwörter.
+
+Nach Präzisierung (Imports statt Methodennamen, `Login Data` statt `credentials`)
+bleiben 2 bzw. 0 Treffer. Beide Zahlen stehen hier, weil eine Matrix ohne die
+Fehlalarme den Eindruck erzeugt, sie sei vom ersten Versuch an richtig gewesen.
+
+### 26.5 Was dieser Sweep nicht kann
+
+| Grenze | Warum | Wo es trotzdem geprüft ist |
+|---|---|---|
+| Laufzeitverhalten | statische Suche sieht keine ausgeführten Aufrufe | Abschnitte 20 und 23 (Interpreter, Stubs) |
+| Verschlüsselte Strings | Kuros Pool ist AES/GCM-verschlüsselt | Abschnitt 21.5 (entschlüsselt) |
+| Fremdbibliotheken | würden die Matrix dominieren | Abschnitte 19 und 25 (separat) |
+| Semantik | ein Marker sagt nicht, *was* der Aufruf tut | jeder Treffer oben einzeln gelesen |
+
+### 26.6 Ergebnis: der vollständige Stand
+
+| Projekt | Abdeckung | Urteil | Kernaussage |
+|---|---|---|---|
+| **Donut** | 228/228 Dateien | 🟢 | kein Netzwerk, keine Injektion, keine Persistenz; reiner Client |
+| **Spectre** | 640/640 Dateien | 🟡 | Microsoft-Login korrekt, aber Refresh-Tokens im Klartext; lädt Chromium nach |
+| **Grinch** | 91/91 Dateien | 🟠 | injiziert (nativ + Attach), steuert das Spiel über 38 Kommandos, Kanal ohne Auth |
+| **Kuro** | 50/50 Klassen | 🟠 | saubere Krypto (Ed25519), korrektes PKCE, aber kein Quellcode einsehbar |
+
+Alle 1.009 Dateien sind gescannt, jeder Treffer ist gelesen und bewertet. Die
+verbleibenden offenen Punkte sind benannt, nicht verdeckt:
+
+1. Kuros Backend-Domain ist zur Laufzeit aus der Aktivierungsdatei — nicht statisch.
+2. Kuros Schlüsselpaar-Algorithmus steckt in einem Bootstrap-Lambda.
+3. Grinchs Agent ist zur Laufzeit fernsteuerbar, wenn der Port erreichbar ist.
