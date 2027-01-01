@@ -1255,3 +1255,112 @@ danach    Strings als UTF-16BE, ohne Längenfeld
 Neu ist die Sicherheit, mit der die Grinch-Architektur belegt ist: Der Launcher kann
 injizieren, der injizierte Teil hat kein Netzwerk, und der Netzwerk-Teil ist ein
 separates Fenster-Programm.
+
+---
+
+## 22. Zwölfte Prüfrunde: Was verlässt den Rechner?
+
+Bisher war bei Donut und Spectre vor allem die *Struktur* geprüft (JAR-Inventar,
+Mixins, Lizenzen). Diese Runde stellt die eine Frage, die für einen Nutzer zählt:
+**Welche Daten gehen wohin, und wo bleiben Zugangsdaten liegen?**
+
+Methode: vollständige Textsuche über alle 868 Java-Quelldateien (228 Donut,
+640 Spectre) nach URLs, Netzwerk-APIs, Prozessaufrufen und Datensammlern —
+Testcode (`gametest/`, `smokeTest/`) ausgenommen.
+
+### 22.1 Die Netzwerk-Inventur
+
+| Projekt | Gegenstelle | Zweck |
+|---|---|---|
+| **Donut** | **keine** | kein `HttpClient`, kein `Socket`, kein `URLConnection`, keine URL im Code |
+| **Spectre** | `login.live.com`, `device.auth.xboxlive.com`, `sisu.xboxlive.com`, `api.minecraftservices.com`, `api.mojang.com`, `sessionserver.mojang.com` | Microsoft-/Mojang-Login, Skin-Abfrage |
+| **Spectre** | `soundcloud.com`, `youtube.com`, `lrclib.net` | Musik-Player, Songtexte |
+| **Spectre** | `1.1.1.1:443` | Proxy-Check (Cloudflare-DNS als neutraler Testpunkt) |
+| **Kuro** | 11 eigene Endpunkte (Abschnitt 21.4) | Lizenz, Release, Sitzung |
+| **Grinch** | `127.0.0.1:7866–7875` (nur Loopback, Abschnitt 18) | Overlay-Kanal zwischen eigenen Prozessen |
+
+Bei Spectre sind die verdächtig aussehenden Treffer einzeln geprüft und entlastet:
+
+- `https://youtube.com@evil.test/` und `https://youtube.com.example.org/` stehen in
+  **URL-Validierungstests** — genau die Fälle, in denen ein naiver Parser den Host
+  falsch bestimmt. Dass sie als Test auftauchen, spricht für den Code, nicht dagegen.
+- `Runtime.getRuntime()` ist **ein** Aufruf: `availableProcessors()` für die Größe des
+  Thread-Pools (`CharacterCache`). Kein `exec`.
+- `InetAddress`/`InetAddresses` (Guava) sind reine **IP-Validierung** für Server- und
+  Proxy-Eingaben, kein Verbindungsaufbau.
+
+### 22.2 Donut: ein Client ohne Netzwerk
+
+Donut ist der einzige der vier, der **überhaupt keinen Netzwerkcode** enthält. Die
+einzigen Treffer auf `java.net` liegen in einem Ore-Generator und einem Gametest.
+Kein `System.getenv`, kein `Runtime`, kein Nachladen von Klassen. Was ein Client ohne
+Netzwerk nicht kann: Telemetrie senden, Zugangsdaten weitergeben, Code nachladen.
+Urteil 🟢 bleibt damit nicht nur plausibel, sondern begründet.
+
+### 22.3 Spectre: Microsoft-Login — korrekt gebaut
+
+Spectre kann sich mit dem **Microsoft-Konto** anmelden. Der Ablauf ist der offizielle
+Device-Code-Flow:
+
+```
+https://login.live.com/oauth20_connect.srf      → device_code anfordern
+https://login.live.com/oauth20_token.srf        → device_code gegen Token tauschen
+https://device.auth.xboxlive.com/device/authenticate
+https://sisu.xboxlive.com/authorize             → XSTS-Token
+https://api.minecraftservices.com/launcher/login → Minecraft-Token
+```
+
+Bemerkenswert ist die **Proof-of-Possession-Signatur** für Xbox Live: Spectre erzeugt
+ein EC-Schlüsselpaar (`secp256r1`), signiert jede Anfrage mit
+`SHA256withECDSAinP1363Format` über eine exakt zusammengesetzte Struktur
+(Version, Zeitstempel in Windows-Epoche, Methode, Pfad, Body) und schickt den
+öffentlichen Schlüssel als JWK mit. Das ist wesentlich mehr Aufwand als nötig — und
+genau das, was Microsoft verlangt. Kein Hinweis auf einen Umweg: alle Ziele sind
+Microsoft-/Mojang-Domains.
+
+### 22.4 Der Haken: die Tokens liegen im Klartext
+
+```
+.minecraft/config/spectre/accounts.json
+```
+
+```json
+{ "version": 1, "accounts": [ { "id": "…", "type": "MICROSOFT",
+  "name": "…", "uuid": "…", "token": "<refresh-token>" } ] }
+```
+
+- **Keine Verschlüsselung.** In der gesamten Konten-Verwaltung gibt es kein `Cipher`,
+  kein `AES`, keinen Keystore — der Wert geht direkt als JSON-Feld `token` auf die Platte.
+- Gespeichert wird bei `MICROSOFT` das **Refresh-Token**, also die langlebige Variante.
+  Wer diese Datei liest, kann das Konto übernehmen, ohne das Passwort zu kennen.
+- Sauber gelöst ist dagegen das Schreiben: temp-Datei + `ATOMIC_MOVE`, damit die Datei
+  bei einem Absturz nicht halb geschrieben zurückbleibt.
+- Es gibt **keinen Hinweis in der Oberfläche**, dass dort ein solches Geheimnis liegt.
+
+Das ist kein Schadcode — es ist der Normalfall bei Minecraft-Clients, aber es ist der
+Grund, warum Spectre 🟡 bleibt und nicht 🟢: Der Client ist vertrauenswürdig, sein
+Speicherort für Geheimnisse ist es nicht.
+
+### 22.5 Praktische Folgen
+
+| Situation | Empfehlung |
+|---|---|
+| Spectre auf einem Rechner mit anderem Benutzerprofil | `config/spectre/accounts.json` schützt nichts — Konten besser nicht dauerhaft speichern |
+| Cloud-Sync von `.minecraft` | Die Datei liegt im Sync-Pfad und enthält ein Refresh-Token → ausschließen |
+| Weitergabe/Backup des `.minecraft`-Ordners | vorher `accounts.json` löschen |
+| Spectre deinstallieren | Datei bleibt zurück; manuell löschen und Token bei Microsoft ungültig machen (Passwort ändern) |
+| Donut | kein Netzwerk, keine Tokens, nichts zu beachten |
+
+### 22.6 Ergebnis der zwölften Runde
+
+| Achse | Prüfung | Ergebnis |
+|---|---|---|
+| Donut Netzwerk | 228 Dateien, alle Netzwerk-APIs | 🟢 kein Netzwerkcode |
+| Spectre Netzwerk | 640 Dateien, Ziele + Kontext | 🟢 nur Microsoft/Mojang/Media |
+| Spectre Logins | Device-Code + ECDSA-PoP | 🟢 korrekt implementiert |
+| Spectre Tokenablage | Speicherort, Format, Schutz | 🟡 Klartext-JSON mit Refresh-Token |
+| Kuro Netzwerk | 11 Endpunkte (Abschnitt 21) | 🟠 Domain nicht statisch bestimmbar |
+| Grinch Netzwerk | Loopback only (Abschnitt 18/21) | 🟠 unauthentifizierter Kanal |
+
+**Gesamturteil unverändert:** Donut 🟢 · Spectre 🟡 · Grinch 🟠 · Kuro 🟠 — aber die
+Begründungen sind jetzt belegt statt eingeschätzt.
